@@ -105,9 +105,23 @@ func run(cfg *config.Config) int {
 		slog.Error("query", "err", err)
 		return 1
 	}
-	httpSrv, err := api.NewServer(cfg.HTTP, cfg.OAuth2, query, db, counters, ui.Files)
+	// The API and the enrich pipeline share one ASN database. Close it after
+	// HTTP has stopped so a lookup cannot race Close.
+	pipe, asnDB, err := newPipeline(cfg, counters)
+	if err != nil {
+		slog.Error("enrich", "err", err)
+		return 1
+	}
+	var asnDir api.ASNDirectory
+	if opened, ok := asnDB.(*iptoasn.DB); ok {
+		asnDir = opened
+	}
+	httpSrv, err := api.NewServer(cfg.HTTP, cfg.OAuth2, query, db, counters, ui.Files, asnDir)
 	if err != nil {
 		slog.Error("http", "err", err)
+		if asnDB != nil {
+			_ = asnDB.Close()
+		}
 		return 1
 	}
 	// Not a child of the pipeline context: canceling HTTP must not drop the drain.
@@ -118,11 +132,6 @@ func run(cfg *config.Config) int {
 	// Pipeline.Run is the only Submit caller.
 	datagrams := make(chan ingest.Datagram, cfg.UDP.DatagramQueue)
 	flows := make(chan flow.Flow, cfg.UDP.FlowQueue)
-	pipe, asnDB, err := newPipeline(cfg, counters)
-	if err != nil {
-		slog.Error("enrich", "err", err)
-		return 1
-	}
 
 	// readerCtx closes the socket. pipeCtx stays live across the datagram
 	// drain so decoded flows already in the queue are still enriched.
@@ -219,12 +228,6 @@ func run(cfg *config.Config) int {
 		slog.Error("writer", "err", writerErr)
 		exit = 1
 	}
-	if asnDB != nil {
-		if err := asnDB.Close(); err != nil {
-			slog.Error("asn database", "err", err)
-			exit = 1
-		}
-	}
 	if err := db.Checkpoint(); err != nil {
 		slog.Error("checkpoint", "err", err)
 		exit = 1
@@ -240,6 +243,12 @@ func run(cfg *config.Config) int {
 	case <-time.After(5 * time.Second):
 		slog.Error("http shutdown timed out")
 	}
+	if asnDB != nil {
+		if err := asnDB.Close(); err != nil {
+			slog.Error("asn database", "err", err)
+			exit = 1
+		}
+	}
 	return exit
 }
 
@@ -248,7 +257,8 @@ func run(cfg *config.Config) int {
 // the XDG cache file from iptoasn.DatabaseFile. A missing file stays the stub.
 // A file that exists and is not a readable MMDB returns that error and does
 // not start the pipeline. The closer is the open ASN database, or nil when
-// ASN is the stub. Close it after the pipeline workers have returned.
+// ASN is the stub. The HTTP server uses that same database. Close it after
+// the pipeline workers have returned and HTTP has stopped.
 // Each log line says whether addresses stay on this host.
 func newPipeline(cfg *config.Config, counters *obs.Counters) (*enrich.Pipeline, io.Closer, error) {
 	caches := map[enrich.ProviderName]*enrich.Cache{}

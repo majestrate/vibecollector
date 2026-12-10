@@ -133,16 +133,20 @@ export function filterSearch(filters: Filters): URLSearchParams {
  * The result is the status and the parsed body.
  * It rejects with Unauthorized on 401 after the login redirect starts.
  * It rejects with LoginFailed when that redirect cannot start.
- * A 401 with a refresh token in memory refreshes once and retries the GET once.
+ * A 401 with a refresh token in memory refreshes once and retries the request once.
+ * method defaults to GET. POST is used for the ASN backfill.
  * The bearer comes from memory. It does not read localStorage or the query string.
  */
-export async function apiSend(route: string, opts?: { query?: URLSearchParams; fresh?: boolean }): Promise<{ status: number; body: unknown }> {
+export async function apiSend(
+  route: string,
+  opts?: { query?: URLSearchParams; fresh?: boolean; method?: "GET" | "POST" },
+): Promise<{ status: number; body: unknown }> {
   return send(route, opts, true);
 }
 
 async function send(
   route: string,
-  opts: { query?: URLSearchParams; fresh?: boolean } | undefined,
+  opts: { query?: URLSearchParams; fresh?: boolean; method?: "GET" | "POST" } | undefined,
   allowRefresh: boolean,
 ): Promise<{ status: number; body: unknown }> {
   const query = opts?.query;
@@ -152,7 +156,7 @@ async function send(
   const token = accessToken();
   if (token) headers.set("Authorization", "Bearer " + token);
   if (opts?.fresh) headers.set("Cache-Control", "no-store");
-  const res = await fetch(url, { headers, redirect: "error" });
+  const res = await fetch(url, { method: opts?.method ?? "GET", headers, redirect: "error" });
   if (res.status === 401) {
     await res.body?.cancel();
     if (allowRefresh && refreshToken() && clientCreds()) {

@@ -77,6 +77,7 @@ type Server struct {
 	counters *obs.Counters
 	cache    *Cache
 	ui       fs.FS
+	asn      ASNDirectory
 	spec     []byte
 	mux      *http.ServeMux
 
@@ -98,10 +99,13 @@ type authCode struct {
 // cfg.APIPrefix empty means /api/v1. cfg.BasePath empty means /.
 // Every route is mounted under BasePath. oauth is the in-process authorization server.
 // q, clients, and counters are required; a nil returns ErrNilDep. clients is the
-// credential directory for client_credentials. ui is the static tree.
-// A nil ui serves no files. A non-positive query-cache TTL or entry cap returns ErrBadCap.
+// credential directory for client_credentials and the pool that stores flows.
+// ui is the static tree. A nil ui serves no files.
+// asn is the local ASN database. A nil asn leaves GET /asn and POST /asn-backfill
+// unconfigured; they write nothing and return not_configured.
+// A non-positive query-cache TTL or entry cap returns ErrBadCap.
 // The handler does not terminate TLS.
-func NewServer(cfg config.HTTP, oauth config.OAuth2, q *store.Query, clients *store.DB, counters *obs.Counters, ui fs.FS) (*Server, error) {
+func NewServer(cfg config.HTTP, oauth config.OAuth2, q *store.Query, clients *store.DB, counters *obs.Counters, ui fs.FS, asn ASNDirectory) (*Server, error) {
 	if q == nil {
 		return nil, fmt.Errorf("%w: query", ErrNilDep)
 	}
@@ -146,6 +150,7 @@ func NewServer(cfg config.HTTP, oauth config.OAuth2, q *store.Query, clients *st
 		counters: counters,
 		cache:    cache,
 		ui:       ui,
+		asn:      asn,
 		spec:     spec,
 		mux:      http.NewServeMux(),
 		codes:    map[string]authCode{},
@@ -166,6 +171,7 @@ func (s *Server) routes() {
 		s.mux.HandleFunc("GET "+s.prefix+"/"+name, s.route(name))
 	}
 	s.netdbRoutes()
+	s.asnRoutes()
 	if s.ui != nil {
 		s.mux.Handle("/", s.uiHandler())
 	}
@@ -1197,36 +1203,40 @@ func exportersJSON(rows []store.ExporterRow) map[string]any {
 }
 
 type flowBody struct {
-	ID                int64  `json:"id"`
-	Start             string `json:"start"`
-	End               string `json:"end"`
-	Exporter          string `json:"exporter"`
-	Domain            int64  `json:"domain"`
-	Version           int    `json:"version"`
-	Src               string `json:"src"`
-	Dst               string `json:"dst"`
-	SrcPort           *int   `json:"src_port,omitempty"`
-	DstPort           *int   `json:"dst_port,omitempty"`
-	Proto             *int   `json:"proto,omitempty"`
-	Packets           dec    `json:"packets"`
-	Octets            dec    `json:"octets"`
-	CounterSemantics  string `json:"counter_semantics"`
-	OctetSemantics    string `json:"octet_semantics"`
-	FlowDirection     *int   `json:"flow_direction,omitempty"`
-	Sampled           bool   `json:"sampled"`
-	SamplingInterval  *int64 `json:"sampling_interval,omitempty"`
-	SamplingAlgorithm *int   `json:"sampling_algorithm,omitempty"`
-	ClockClamped      bool   `json:"clock_clamped"`
-	BGPSrc            *int64 `json:"bgp_src_as,omitempty"`
-	BGPDst            *int64 `json:"bgp_dst_as,omitempty"`
-	SrcScope          string `json:"src_scope"`
-	DstScope          string `json:"dst_scope"`
-	SrcGeo            string `json:"src_geo"`
-	DstGeo            string `json:"dst_geo"`
-	SrcASN            string `json:"src_asn"`
-	DstASN            string `json:"dst_asn"`
-	SrcRep            string `json:"src_rep"`
-	DstRep            string `json:"dst_rep"`
+	ID                int64   `json:"id"`
+	Start             string  `json:"start"`
+	End               string  `json:"end"`
+	Exporter          string  `json:"exporter"`
+	Domain            int64   `json:"domain"`
+	Version           int     `json:"version"`
+	Src               string  `json:"src"`
+	Dst               string  `json:"dst"`
+	SrcPort           *int    `json:"src_port,omitempty"`
+	DstPort           *int    `json:"dst_port,omitempty"`
+	Proto             *int    `json:"proto,omitempty"`
+	Packets           dec     `json:"packets"`
+	Octets            dec     `json:"octets"`
+	CounterSemantics  string  `json:"counter_semantics"`
+	OctetSemantics    string  `json:"octet_semantics"`
+	FlowDirection     *int    `json:"flow_direction,omitempty"`
+	Sampled           bool    `json:"sampled"`
+	SamplingInterval  *int64  `json:"sampling_interval,omitempty"`
+	SamplingAlgorithm *int    `json:"sampling_algorithm,omitempty"`
+	ClockClamped      bool    `json:"clock_clamped"`
+	BGPSrc            *int64  `json:"bgp_src_as,omitempty"`
+	BGPDst            *int64  `json:"bgp_dst_as,omitempty"`
+	SrcScope          string  `json:"src_scope"`
+	DstScope          string  `json:"dst_scope"`
+	SrcGeo            string  `json:"src_geo"`
+	DstGeo            string  `json:"dst_geo"`
+	SrcASN            string  `json:"src_asn"`
+	DstASN            string  `json:"dst_asn"`
+	SrcASNNumber      *uint32 `json:"src_asn_number,omitempty"`
+	SrcASNName        string  `json:"src_asn_name,omitempty"`
+	DstASNNumber      *uint32 `json:"dst_asn_number,omitempty"`
+	DstASNName        string  `json:"dst_asn_name,omitempty"`
+	SrcRep            string  `json:"src_rep"`
+	DstRep            string  `json:"dst_rep"`
 }
 
 func flowPageJSON(page store.FlowPage) map[string]any {
@@ -1261,6 +1271,10 @@ func flowPageJSON(page store.FlowPage) map[string]any {
 			DstGeo:            row.DstGeo,
 			SrcASN:            row.SrcASN,
 			DstASN:            row.DstASN,
+			SrcASNNumber:      row.SrcASNNumber,
+			SrcASNName:        row.SrcASNName,
+			DstASNNumber:      row.DstASNNumber,
+			DstASNName:        row.DstASNName,
 			SrcRep:            row.SrcRep,
 			DstRep:            row.DstRep,
 		})

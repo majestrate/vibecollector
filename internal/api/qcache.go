@@ -74,6 +74,16 @@ func (c *Cache) Do(key string, bypass bool, load func() ([]byte, error)) ([]byte
 	return append([]byte(nil), v.([]byte)...), nil
 }
 
+// Clear drops every stored body.
+// A backfill calls it so the next read of flows sees the rows just written.
+// An in-flight load may store a body that was read before the write.
+func (c *Cache) Clear() {
+	if c == nil || c.entries == nil {
+		return
+	}
+	c.entries.Purge()
+}
+
 func (c *Cache) fresh(key string) ([]byte, bool) {
 	ent, ok := c.entries.Get(key)
 	if !ok {

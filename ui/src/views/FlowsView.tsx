@@ -1,10 +1,11 @@
 import { useState, type ReactElement } from "react";
+import { storeASNBackfill, storedASNText, useASNBackfill, type ASNHit } from "../asn";
 import { useFilters } from "../filters";
 import { formatInZone } from "../filters";
 import { protocolText, serviceLabel, useFlowLabels } from "../netdb";
 import { portText } from "../ports";
 import { addressScope } from "../scope";
-import { asText, QueryBody, useGET } from "../query";
+import { asText, bumpQueries, QueryBody, useGET } from "../query";
 
 const EMPTY_FLOWS: FlowRow[] = [];
 
@@ -15,6 +16,12 @@ interface FlowRow {
   dst: string;
   src_scope?: string;
   dst_scope?: string;
+  src_asn?: string;
+  dst_asn?: string;
+  src_asn_number?: number;
+  src_asn_name?: string;
+  dst_asn_number?: number;
+  dst_asn_name?: string;
   src_port?: number | null;
   dst_port?: number | null;
   proto?: number | null;
@@ -40,6 +47,8 @@ interface FlowPage {
  * FlowsView is the keyset flow table for the shared filter set.
  * It pages 100 rows at a time. It does not keep a second copy of the range.
  * Protocol and service names come from the signed-in client's lookup API.
+ * An endpoint whose ASN outcome is still missing is labeled from GET /asn.
+ * Store missing ASN writes those outcomes onto the flows in the current range.
  */
 export function FlowsView(): ReactElement {
   const { filters } = useFilters();
@@ -51,6 +60,22 @@ export function FlowsView(): ReactElement {
   const query = useGET<FlowPage>("/flows", { limit: "100", cursor: cursor || undefined });
   const flows = query.data?.flows ?? EMPTY_FLOWS;
   const labels = useFlowLabels(flows);
+  const asnLabels = useASNBackfill(flows);
+  const [backfillNote, setBackfillNote] = useState("");
+  const [backfillBusy, setBackfillBusy] = useState(false);
+
+  async function storeMissing(): Promise<void> {
+    setBackfillBusy(true);
+    try {
+      const result = await storeASNBackfill(filters.start, filters.end);
+      setBackfillNote(result.message);
+      if (result.ok) bumpQueries();
+    } catch {
+      setBackfillNote("ASN backfill failed.");
+    } finally {
+      setBackfillBusy(false);
+    }
+  }
 
   function goNext(): void {
     const next = query.data?.next_cursor;
@@ -68,9 +93,15 @@ export function FlowsView(): ReactElement {
   return (
     <section>
       <h1>Flows</h1>
-      <label>
-        <input type="checkbox" checked={showEstimate} onChange={(e) => setShowEstimate(e.target.checked)} /> Show estimate
-      </label>
+      <div className="row">
+        <label>
+          <input type="checkbox" checked={showEstimate} onChange={(e) => setShowEstimate(e.target.checked)} /> Show estimate
+        </label>
+        <button type="button" onClick={() => void storeMissing()} disabled={backfillBusy}>
+          Store missing ASN
+        </button>
+      </div>
+      {backfillNote ? <p className="note">{backfillNote}</p> : null}
       <QueryBody loading={query.loading} error={query.error}>
         {query.data?.truncated ? <p>raw_available_from {query.data.raw_available_from}</p> : null}
         <table>
@@ -95,10 +126,10 @@ export function FlowsView(): ReactElement {
                 <tr key={String(flow.id)}>
                   <td>{wall(flow.start, filters.tz)}</td>
                   <td>
-                    <Address addr={flow.src} scope={flow.src_scope} />
+                    <Address addr={flow.src} scope={flow.src_scope} asn={endpointASN(flow.src_asn, flow.src_asn_number, flow.src_asn_name, asnLabels.get(flow.src))} />
                   </td>
                   <td>
-                    <Address addr={flow.dst} scope={flow.dst_scope} />
+                    <Address addr={flow.dst} scope={flow.dst_scope} asn={endpointASN(flow.dst_asn, flow.dst_asn_number, flow.dst_asn_name, asnLabels.get(flow.dst))} />
                   </td>
                   <td>
                     {portText(
@@ -138,12 +169,13 @@ export function FlowsView(): ReactElement {
 }
 
 /**
- * Address shows one endpoint and, when it is not global, its scope string.
+ * Address shows one endpoint, its scope when it is not global, and its ASN when known.
  * addr is the IP. scope is src_scope or dst_scope from the flow.
+ * asn is the stored number or the number from GET /asn.
  * An address inside 200::/7 is labeled yggdrasil even when the stored scope
  * is still global.
  */
-function Address({ addr, scope }: { addr: string; scope?: string }): ReactElement {
+function Address({ addr, scope, asn }: { addr: string; scope?: string; asn: string }): ReactElement {
   const label = addressScope(addr, scope);
   return (
     <>
@@ -154,8 +186,31 @@ function Address({ addr, scope }: { addr: string; scope?: string }): ReactElemen
           <span className="badge">{label}</span>
         </>
       ) : null}
+      {asn ? (
+        <>
+          {" "}
+          <span className="badge">{asn}</span>
+        </>
+      ) : null}
     </>
   );
+}
+
+/**
+ * endpointASN is the label shown beside one address.
+ * outcome value uses the stored number and name.
+ * Any other outcome uses looked, which is the GET /asn result for that address.
+ * The result is empty when neither source has a number.
+ */
+function endpointASN(
+  outcome: string | undefined,
+  number: number | undefined,
+  name: string | undefined,
+  looked: ASNHit | undefined,
+): string {
+  if (outcome === "value") return storedASNText(number, name);
+  if (!looked) return "";
+  return storedASNText(looked.asn, looked.name);
 }
 
 function Badges({ flow }: { flow: FlowRow }): ReactElement {

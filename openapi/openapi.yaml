@@ -59,6 +59,10 @@ tags:
     description: |
       Additive protocol and service names for the bearer client.
       Rows are applied after the host tables. A host name keeps the host value on lookup.
+  - name: asn
+    description: |
+      Local IPtoASN lookup and a write of missing ASN outcomes onto stored flows.
+      These routes do not send addresses off the host. They are not the ASN traffic breakdown.
 security:
   - oauth2: [read]
 paths:
@@ -850,6 +854,160 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NetAbsent"
+
+  /api/v1/asn:
+    get:
+      tags: [asn]
+      operationId: lookupASN
+      summary: Look up an ASN by address, or the prefixes for an ASN
+      description: |
+        Reads the local IPtoASN database. It does no network I/O.
+        Supply `ip` or `number`, not both.
+        `ip` is one address. The result is that address's autonomous system and the stored prefix.
+        `number` is one ASN. The result is the organization and every prefix stored for it.
+        Those prefixes are the networks in the file, not every host address inside them.
+        No record is `kind` `no_data`. A number that does not fit in the record is `kind` `error`.
+        A missing database is 503 `not_configured`.
+        This is not `GET /asns`, which is the traffic breakdown for a time window.
+      security: [{ oauth2: [read] }]
+      parameters:
+        - name: ip
+          in: query
+          required: false
+          description: Address to look up. IPv4-mapped IPv6 is unmapped first.
+          schema:
+            type: string
+        - name: number
+          in: query
+          required: false
+          description: Autonomous system number, decimal, with no leading zero.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 4294967295
+      responses:
+        "200":
+          description: The lookup result. `kind` is `value`, `no_data`, or `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ASNLookup"
+              examples:
+                address:
+                  value:
+                    kind: value
+                    asn: 15169
+                    name: GOOGLE
+                    prefix: 8.8.8.0/24
+                prefixes:
+                  value:
+                    kind: value
+                    asn: 15169
+                    name: GOOGLE
+                    prefixes: ["8.8.8.0/24", "2001:4860:4860::/48"]
+                miss:
+                  value:
+                    kind: no_data
+        "400":
+          description: Both selectors are set, neither is set, or a selector is not an address or ASN.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetBadRequest"
+              example:
+                error: bad_request
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "503":
+          description: The local ASN database is not configured. No lookup is performed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ASNUnavailable"
+              example:
+                error: not_configured
+
+  /api/v1/asn-backfill:
+    post:
+      tags: [asn]
+      operationId: backfillASN
+      summary: Write missing ASN outcomes onto stored flows
+      description: |
+        Looks up each distinct endpoint whose ASN outcome is `not_configured`, `no_data`, or `error`
+        and stores the result on those flow rows.
+        `start` and `end` are both RFC 3339. Together they limit the write to that half-open window.
+        Omitting both updates every stored flow. Supplying only one of them is 400 `bad_range`.
+        An address that is not global is stored as `skipped` and is not looked up.
+        A database miss is stored as `no_data`. A lookup error leaves that address unchanged.
+        Rows already stored as `value` or `skipped` are not changed.
+        Organization names for written values are stored in `asn_names`.
+        `asn_1m` and the other traffic rollups are not rebuilt, so the ASN breakdown for that past window stays as it was at ingest.
+        A missing database is 503 `not_configured` and writes nothing.
+        The query cache is dropped after a successful write.
+        `src_rows` and `dst_rows` count rows whose outcome, number, or name changed.
+        Writing the same `no_data` again does not count.
+      security: [{ oauth2: [read] }]
+      parameters:
+        - name: start
+          in: query
+          required: false
+          description: Window start, RFC 3339. Required when `end` is set.
+          schema:
+            type: string
+            format: date-time
+        - name: end
+          in: query
+          required: false
+          description: Window end, RFC 3339, exclusive. Required when `start` is set. Must be after `start`.
+          schema:
+            type: string
+            format: date-time
+      responses:
+        "200":
+          description: |
+            How many addresses were considered and how many flow rows changed.
+            `values`, `no_data`, `skipped`, and `lookup_errors` partition `addresses`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ASNBackfill"
+              example:
+                addresses: 4
+                src_rows: 3
+                dst_rows: 2
+                values: 2
+                no_data: 1
+                skipped: 1
+                lookup_errors: 0
+        "400":
+          $ref: "#/components/responses/BadRange"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          description: The database write failed. That call writes nothing.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QueryFailed"
+              example:
+                error: query_failed
+        "503":
+          description: |
+            The local ASN database is not configured, or the write exceeded 2 minutes.
+            `not_configured` writes nothing.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/ASNUnavailable"
+                  - $ref: "#/components/schemas/QueryTimeout"
+              examples:
+                not_configured:
+                  value:
+                    error: not_configured
+                query_timeout:
+                  value:
+                    error: query_timeout
 
   /api/v1/protocol:
     get:
@@ -1759,6 +1917,24 @@ components:
           type: string
           enum: [query_timeout]
           description: The read exceeded 5 seconds.
+    QueryFailed:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: string
+          enum: [query_failed]
+          description: The database read or write failed.
+    ASNUnavailable:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: string
+          enum: [not_configured]
+          description: The local ASN database is not open. Nothing was looked up or written.
     JsonCount:
       type: integer
       minimum: 0
@@ -2328,6 +2504,24 @@ components:
           $ref: "#/components/schemas/Outcome"
         dst_asn:
           $ref: "#/components/schemas/Outcome"
+        src_asn_number:
+          type: integer
+          minimum: 0
+          maximum: 4294967295
+          description: |
+            Enriched source ASN. Present when `src_asn` is `value` and a number is stored.
+        src_asn_name:
+          type: string
+          description: Organization stored with `src_asn_number`. Omitted when that name is null.
+        dst_asn_number:
+          type: integer
+          minimum: 0
+          maximum: 4294967295
+          description: |
+            Enriched destination ASN. Present when `dst_asn` is `value` and a number is stored.
+        dst_asn_name:
+          type: string
+          description: Organization stored with `dst_asn_number`. Omitted when that name is null.
         src_rep:
           $ref: "#/components/schemas/Outcome"
         dst_rep:
@@ -2354,6 +2548,68 @@ components:
         Enrichment outcome kind. `value` means a provider returned data.
         This field is that kind, not the GeoIP, ASN, or reputation record.
       enum: [not_configured, no_data, error, value, skipped]
+    ASNLookup:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      description: |
+        One local ASN lookup. An address result uses `prefix`.
+        An ASN result uses `prefixes`. `name` is the organization.
+      properties:
+        kind:
+          type: string
+          enum: [value, no_data, error]
+        asn:
+          type: integer
+          minimum: 0
+          maximum: 4294967295
+        name:
+          type: string
+        prefix:
+          type: string
+          description: Network stored for the requested address. Present on an address hit.
+        prefixes:
+          type: array
+          description: Networks stored for the requested ASN, ordered by address and prefix length.
+          items:
+            type: string
+        code:
+          type: string
+          description: Present when `kind` is `error`. `asn_range`, `lookup`, or `timeout`.
+    ASNBackfill:
+      type: object
+      additionalProperties: false
+      required: [addresses, src_rows, dst_rows, values, no_data, skipped, lookup_errors]
+      description: |
+        Counts from one server-side ASN backfill.
+        `src_rows` and `dst_rows` are flow rows whose ASN columns changed.
+      properties:
+        addresses:
+          type: integer
+          minimum: 0
+          description: Distinct endpoints whose outcome was `not_configured`, `no_data`, or `error`.
+        src_rows:
+          type: integer
+          minimum: 0
+        dst_rows:
+          type: integer
+          minimum: 0
+        values:
+          type: integer
+          minimum: 0
+          description: Addresses stored as `value`.
+        no_data:
+          type: integer
+          minimum: 0
+          description: Addresses the database does not contain, stored as `no_data`.
+        skipped:
+          type: integer
+          minimum: 0
+          description: Addresses that are not global, stored as `skipped`.
+        lookup_errors:
+          type: integer
+          minimum: 0
+          description: Addresses left unchanged because the lookup failed.
     Timeseries:
       type: object
       additionalProperties: false

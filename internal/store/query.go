@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"net/netip"
 	"strconv"
@@ -153,6 +154,9 @@ type FlowPage struct {
 
 // FlowRow is one stored flow. Optional pointers are nil when the column is NULL.
 // Packets and Octets are the exported counters. They are not multiplied by N.
+// SrcASN and DstASN are outcome kinds. SrcASNNumber and SrcASNName are set only
+// when SrcASN is value and the stored number fits in uint32. The destination
+// fields follow the same rule. An empty name means the organization column is null.
 type FlowRow struct {
 	ID                 int64
 	Start, End         time.Time
@@ -174,6 +178,10 @@ type FlowRow struct {
 	SrcScope, DstScope string
 	SrcGeo, DstGeo     string
 	SrcASN, DstASN     string
+	SrcASNNumber       *uint32
+	DstASNNumber       *uint32
+	SrcASNName         string
+	DstASNName         string
 	SrcRep, DstRep     string
 }
 
@@ -370,7 +378,8 @@ func (q *Query) Flows(ctx context.Context, f Filter) (FlowPage, error) {
 		src_port, dst_port, ip_proto, packets, octets, counter_semantics, octet_semantics,
 		flow_direction, sampled, sampling_interval, sampling_algorithm, clock_clamped,
 		bgp_src_as, bgp_dst_as, src_scope, dst_scope,
-		src_geo_outcome, dst_geo_outcome, src_asn_outcome, dst_asn_outcome, src_rep_outcome, dst_rep_outcome
+		src_geo_outcome, dst_geo_outcome, src_asn_outcome, dst_asn_outcome, src_rep_outcome, dst_rep_outcome,
+		src_asn, src_asn_name, dst_asn, dst_asn_name
 		FROM flows WHERE ` + w.sql + ` ORDER BY flow_start_ms, id LIMIT ?`
 	rows, err := q.db.pool.QueryContext(ctx, qs, append(w.args, lim+1)...)
 	if err != nil {
@@ -1346,11 +1355,13 @@ func scanFlow(rows *sql.Rows) (FlowRow, int64, int64, error) {
 	var srcPort, dstPort, proto, dir, interval, algo sql.NullInt64
 	var packets, octets int64
 	var sampled, clamped int64
-	var bgpSrc, bgpDst sql.NullInt64
+	var bgpSrc, bgpDst, srcASN, dstASN sql.NullInt64
+	var srcName, dstName sql.NullString
 	err := rows.Scan(&row.ID, &startMS, &endMS, &row.Exporter, &row.Domain, &row.Version, &row.Src, &row.Dst,
 		&srcPort, &dstPort, &proto, &packets, &octets, &row.CounterSemantics, &row.OctetSemantics,
 		&dir, &sampled, &interval, &algo, &clamped, &bgpSrc, &bgpDst, &row.SrcScope, &row.DstScope,
-		&row.SrcGeo, &row.DstGeo, &row.SrcASN, &row.DstASN, &row.SrcRep, &row.DstRep)
+		&row.SrcGeo, &row.DstGeo, &row.SrcASN, &row.DstASN, &row.SrcRep, &row.DstRep,
+		&srcASN, &srcName, &dstASN, &dstName)
 	if err != nil {
 		return FlowRow{}, 0, 0, err
 	}
@@ -1377,7 +1388,22 @@ func scanFlow(rows *sql.Rows) (FlowRow, int64, int64, error) {
 		v := bgpDst.Int64
 		row.BGPDstAS = &v
 	}
+	row.SrcASNNumber, row.SrcASNName = storedASNValue(row.SrcASN, srcASN, srcName)
+	row.DstASNNumber, row.DstASNName = storedASNValue(row.DstASN, dstASN, dstName)
 	return row, startMS, row.ID, nil
+}
+
+// storedASNValue returns the enriched number and organization when outcome is value.
+// A null number, a negative number, or a number above uint32 max returns nil and an empty name.
+func storedASNValue(outcome string, n sql.NullInt64, name sql.NullString) (*uint32, string) {
+	if outcome != "value" || !n.Valid || n.Int64 < 0 || n.Int64 > math.MaxUint32 {
+		return nil, ""
+	}
+	v := uint32(n.Int64)
+	if name.Valid {
+		return &v, name.String
+	}
+	return &v, ""
 }
 
 func nullInt(n sql.NullInt64) *int {
