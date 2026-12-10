@@ -24,7 +24,7 @@ All enrichment uses one common interface. The three providers behind that interf
 - ASN
 - Network reputation
 
-Ship each provider as a stub that implements the interface and returns a typed "not configured" result. A stub does no network I/O and reads no vendor credential. The maintainer writes the real provider clients against that same interface.
+GeoIP and network reputation ship as stubs that implement the interface and return a typed "not configured" result. A stub does no network I/O and reads no vendor credential. The ASN provider reads a local IPtoASN MMDB and does no network I/O on lookup. When `enrich.asn_database` is empty, that file is `$XDG_CACHE_HOME/vibecollector/iptoasn-asn.mmdb`, or `$HOME/.cache/vibecollector/iptoasn-asn.mmdb` when `XDG_CACHE_HOME` is unset, empty, or relative. `vibecollector-ext-resource-fetch` downloads the file into that cache. A missing file leaves ASN not configured. The maintainer writes any further provider clients against the same interface.
 
 Store the flow when a provider returns no data or an error, and record that provider's outcome on the flow. Classify private, loopback, link-local, multicast, and other non-global addresses locally, and skip provider lookups for them.
 
@@ -71,4 +71,4 @@ The public API of every component carries human-readable documentation on the ex
 - Keep `docs/` aligned with the behavior that is actually shipped.
 - Ship schema changes as SQLite migrations.
 - Keep the enrichment interface stable. Add further external data sources as new stubs on that interface until the maintainer supplies the client.
-- Leave third-party provider clients as stubs. The maintainer fills those in.
+- Leave the GeoIP and reputation clients as stubs. The ASN client reads the local IPtoASN database. The maintainer fills in any further provider.

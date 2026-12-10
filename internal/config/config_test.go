@@ -330,7 +330,8 @@ func TestDefaults(t *testing.T) {
 		cfg.Enrich.ASNTTL != 24*time.Hour ||
 		cfg.Enrich.ReputationTTL != time.Hour ||
 		cfg.Enrich.LookupTimeout != 500*time.Millisecond ||
-		cfg.Enrich.CacheEntries != 100000 {
+		cfg.Enrich.CacheEntries != 100000 ||
+		cfg.Enrich.ASNDatabase != "" {
 		t.Fatalf("enrich defaults: %+v", cfg.Enrich)
 	}
 	if cfg.Log.Level != "info" {
@@ -427,6 +428,18 @@ lookup_timeout = "1s"
 	}
 }
 
+func TestASNDatabasePath(t *testing.T) {
+	body := "[enrich]\nasn_database = \"/var/lib/vibecollector/cache/iptoasn-asn.mmdb\"\n"
+	path := writeConfig(t, body, 0o600)
+	cfg, err := Load(Flags{ConfigPath: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Enrich.ASNDatabase != "/var/lib/vibecollector/cache/iptoasn-asn.mmdb" {
+		t.Fatal(cfg.Enrich.ASNDatabase)
+	}
+}
+
 func TestBadConfig(t *testing.T) {
 	cases := []struct {
 		name string
@@ -458,6 +471,7 @@ func TestBadConfig(t *testing.T) {
 		{"zero raw retention", "[db]\nraw_retention = \"0s\"\n"},
 		{"negative zero raw", "[db]\nraw_retention = \"-0s\"\n"},
 		{"zero rollup retention", "[db]\nrollup_retention = \"0h\"\n"},
+		{"asn database newline", "[enrich]\nasn_database = \"cache/foo\\nbar\"\n"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

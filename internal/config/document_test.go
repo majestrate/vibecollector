@@ -29,6 +29,9 @@ func TestDocumentRoundTrip(t *testing.T) {
 	if strings.Contains(doc, "[enrich.geoip]") || strings.Contains(doc, "client_secret") {
 		t.Fatal(doc)
 	}
+	if !strings.Contains(doc, "asn_database = ''") {
+		t.Fatal(doc)
+	}
 	path := filepath.Join(t.TempDir(), "vibecollector.toml")
 	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
 		t.Fatal(err)

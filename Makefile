@@ -5,7 +5,7 @@ BINDIR  ?= $(PREFIX)/bin
 DESTDIR ?=
 
 _OUT ?= out
-_BINS := $(_OUT)/vibecollector out/vibecollector-manage out/vibecollector-genconf
+_BINS := $(_OUT)/vibecollector out/vibecollector-manage out/vibecollector-genconf out/vibecollector-ext-resource-fetch
 
 _UI_ASSET := ui/embed_dist.go
 
@@ -30,6 +30,9 @@ $(_OUT)/vibecollector-manage: $(_OUT)
 
 $(_OUT)/vibecollector-genconf: $(_OUT)
 	CGO_ENABLED=0 go build -o $(_OUT)/vibecollector-genconf ./cmd/genconf
+
+$(_OUT)/vibecollector-ext-resource-fetch: $(_OUT)
+	CGO_ENABLED=0 go build -o $(_OUT)/vibecollector-ext-resource-fetch ./cmd/ext-resource-fetch
 
 compile-bins: $(_BINS)
 	@echo compiled bins
@@ -56,6 +59,7 @@ install:
 	install -m 755 $(_OUT)/vibecollector $(DESTDIR)$(BINDIR)/vibecollector
 	install -m 755 $(_OUT)/vibecollector-manage $(DESTDIR)$(BINDIR)/vibecollector-manage
 	install -m 755 $(_OUT)/vibecollector-genconf $(DESTDIR)$(BINDIR)/vibecollector-genconf
+	install -m 755 $(_OUT)/vibecollector-ext-resource-fetch $(DESTDIR)$(BINDIR)/vibecollector-ext-resource-fetch
 
 clean-package:
 	rm -rfv dist

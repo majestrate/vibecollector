@@ -43,6 +43,8 @@ contents:
     dst: /usr/libexec/vibecollector/manage.bin
   - src: ./out/vibecollector-genconf
     dst: /usr/bin/vibecollector-genconf
+  - src: ./out/vibecollector-ext-resource-fetch
+    dst: /usr/bin/vibecollector-ext-resource-fetch
   - src: /etc/vibecollector.toml
     dst: /var/lib/vibecollector/vibecollector.toml
     type: symlink

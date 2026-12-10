@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"io"
 	"log/slog"
 	"net/netip"
 	"os"
@@ -20,6 +21,7 @@ import (
 	_ "github.com/majestrate/vibecollector/internal/decode/v5"
 	_ "github.com/majestrate/vibecollector/internal/decode/v9"
 	"github.com/majestrate/vibecollector/internal/enrich"
+	"github.com/majestrate/vibecollector/internal/enrich/iptoasn"
 	"github.com/majestrate/vibecollector/internal/enrich/stub"
 	"github.com/majestrate/vibecollector/internal/flow"
 	"github.com/majestrate/vibecollector/internal/ingest"
@@ -116,7 +118,7 @@ func run(cfg *config.Config) int {
 	// Pipeline.Run is the only Submit caller.
 	datagrams := make(chan ingest.Datagram, cfg.UDP.DatagramQueue)
 	flows := make(chan flow.Flow, cfg.UDP.FlowQueue)
-	pipe, err := newPipeline(cfg, counters)
+	pipe, asnDB, err := newPipeline(cfg, counters)
 	if err != nil {
 		slog.Error("enrich", "err", err)
 		return 1
@@ -217,6 +219,12 @@ func run(cfg *config.Config) int {
 		slog.Error("writer", "err", writerErr)
 		exit = 1
 	}
+	if asnDB != nil {
+		if err := asnDB.Close(); err != nil {
+			slog.Error("asn database", "err", err)
+			exit = 1
+		}
+	}
 	if err := db.Checkpoint(); err != nil {
 		slog.Error("checkpoint", "err", err)
 		exit = 1
@@ -235,25 +243,103 @@ func run(cfg *config.Config) int {
 	return exit
 }
 
-// newPipeline builds the three stubs and their caches. Each log line is the
-// startup statement that this process does not send addresses anywhere.
-func newPipeline(cfg *config.Config, counters *obs.Counters) (*enrich.Pipeline, error) {
+// newPipeline builds GeoIP and reputation stubs, the ASN provider, and their caches.
+// ASN opens cfg.Enrich.ASNDatabase when that path is set. An empty path opens
+// the XDG cache file from iptoasn.DatabaseFile. A missing file stays the stub.
+// A file that exists and is not a readable MMDB returns that error and does
+// not start the pipeline. The closer is the open ASN database, or nil when
+// ASN is the stub. Close it after the pipeline workers have returned.
+// Each log line says whether addresses stay on this host.
+func newPipeline(cfg *config.Config, counters *obs.Counters) (*enrich.Pipeline, io.Closer, error) {
 	caches := map[enrich.ProviderName]*enrich.Cache{}
 	var providers []enrich.Provider
+	var asnDB io.Closer
 	for _, name := range []enrich.ProviderName{enrich.ProviderGeoIP, enrich.ProviderASN, enrich.ProviderReputation} {
-		p, err := stub.New(name)
+		var p enrich.Provider
+		var err error
+		if name == enrich.ProviderASN {
+			p, asnDB, err = asnProvider(cfg.Enrich.ASNDatabase)
+		} else {
+			p, err = stub.New(name)
+			if err == nil {
+				slog.Info(string(name) + " provider: not configured, no outbound lookups")
+			}
+		}
 		if err != nil {
-			return nil, err
+			if asnDB != nil {
+				_ = asnDB.Close()
+			}
+			return nil, nil, err
 		}
 		providers = append(providers, p)
 		c, err := enrich.NewCache(cfg.Enrich.CacheEntries)
 		if err != nil {
-			return nil, err
+			if asnDB != nil {
+				_ = asnDB.Close()
+			}
+			return nil, nil, err
 		}
 		caches[name] = c
-		slog.Info(string(name) + " provider: not configured, no outbound lookups")
 	}
-	return enrich.NewPipeline(providers, caches, cfg.Enrich, counters)
+	pipe, err := enrich.NewPipeline(providers, caches, cfg.Enrich, counters)
+	if err != nil {
+		if asnDB != nil {
+			_ = asnDB.Close()
+		}
+		return nil, nil, err
+	}
+	return pipe, asnDB, nil
+}
+
+// asnProvider selects the ASN database path and opens it.
+// configured is enrich.asn_database. An empty configured uses the XDG cache
+// file, $XDG_CACHE_HOME/vibecollector/iptoasn-asn.mmdb or
+// $HOME/.cache/vibecollector/iptoasn-asn.mmdb. When that location cannot be
+// chosen, asnProvider returns the stub. The closer is non-nil only for an open database.
+func asnProvider(configured string) (enrich.Provider, io.Closer, error) {
+	path := configured
+	if path == "" {
+		resolved, err := iptoasn.DatabaseFile()
+		if err != nil {
+			p, serr := stub.New(enrich.ProviderASN)
+			if serr != nil {
+				return nil, nil, serr
+			}
+			slog.Warn("asn provider: not configured, " + err.Error())
+			return p, nil, nil
+		}
+		path = resolved
+	}
+	return openASN(path)
+}
+
+// openASN returns the local IPtoASN database when path names a readable MMDB.
+// An empty path returns the ASN stub and logs that no lookup is configured.
+// A missing file returns the stub and logs that path is absent.
+// Any other open error is returned. The closer is non-nil only for an open database.
+func openASN(path string) (enrich.Provider, io.Closer, error) {
+	if path == "" {
+		p, err := stub.New(enrich.ProviderASN)
+		if err != nil {
+			return nil, nil, err
+		}
+		slog.Info("asn provider: not configured, no outbound lookups")
+		return p, nil, nil
+	}
+	db, err := iptoasn.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			p, serr := stub.New(enrich.ProviderASN)
+			if serr != nil {
+				return nil, nil, serr
+			}
+			slog.Warn("asn provider: not configured, " + path + " is absent")
+			return p, nil, nil
+		}
+		return nil, nil, err
+	}
+	slog.Info("asn provider enabled: local IPtoASN database " + path)
+	return db, db, nil
 }
 
 func newSession(cfg *config.Config, counters *obs.Counters) (*decode.Session, error) {

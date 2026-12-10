@@ -67,12 +67,17 @@ Then install and set it up:
     $ [ -n $EDITOR ] && $EDITOR vibecollector.toml
     $ [ -z $EDITOR ] && ( echo "open $PWD/vibecollector.toml in a text editor and make sure it looks right" ; exit 1 )
 
-Then after the configuration looks fine (defaults work out of the box) run:
+Then run the final resource fetch setup for fetching auxillery external data:
+
+    $ cd $HOME/.local/share/vibecollector
+    $ ./bin/vibecollector-ext-resource-fetch
+
+Finally run the daemon (defaults work out of the box) run:
 
     $ cd $HOME/.local/share/vibecollector
     $ ./bin/vibecollector
 
-Add an initial oauth user:
+In another terminal, add an initial oauth user:
 
     $ ./bin/vibecollector-manage add -id username -secret password
 
@@ -83,3 +88,4 @@ You can generate a random user credential by running:
 The web ui is at http://127.0.0.1:8080/
 
 Use the username and password you just created to log into the webui.
+

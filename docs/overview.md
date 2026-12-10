@@ -28,7 +28,7 @@ VibeCollector can attach three kinds of context to an address:
 - **ASN** — the autonomous system number and name for the address
 - **Network reputation** — whether a provider considers the address abusive, scanned, or otherwise notable, plus the category it reports
 
-Those lookups share one enrichment interface. Each provider ships as a stub that adds no annotation and makes no outbound request. Annotations appear after a real provider client is configured on that interface. A provider that has no answer, or that fails, leaves the flow in the database and records that outcome.
+Those lookups share one enrichment interface. GeoIP and reputation ship as stubs that add no annotation and make no outbound request. ASN reads a local IPtoASN database when that file is present. A missing file leaves ASN unconfigured. A provider that has no answer, or that fails, leaves the flow in the database and records that outcome.
 
 Addresses that are not globally routable — private, loopback, link-local, multicast, and Yggdrasil `200::/7` — are classified on the collector. They are not sent to providers. The flow table shows that classification next to the address. Yggdrasil is scope `yggdrasil`. The flow table also labels an address inside `200::/7` as `yggdrasil` when the stored scope is still `global`. The global-unicast prefix `2000::/3` stays global.
 
@@ -64,4 +64,4 @@ The flow table looks up each flow through that API. The protocol column shows th
 
 Flow records describe who communicated with whom. They stay in the local SQLite file. VibeCollector does not phone home.
 
-A configured GeoIP, ASN, or reputation provider receives the IP addresses it is asked to look up. With the shipped stubs, no addresses leave the host for enrichment.
+GeoIP and reputation stay on this host because those providers are stubs. ASN lookup reads the local IPtoASN file and does not send addresses to a lookup service. The packaged service downloads that file before the collector starts.

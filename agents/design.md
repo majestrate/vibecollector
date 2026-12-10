@@ -17,7 +17,7 @@ This document is the implementation plan. It does not describe code that already
 
 VibeCollector is a single-host NetFlow collector. One Go process binds a UDP socket, decodes NetFlow v5, NetFlow v9 (RFC 3954), and IPFIX (RFC 7011), normalizes each export into a canonical flow, optionally enriches the endpoints, and writes SQLite. The same process serves a JSON API and, in production, the built React UI. Development runs the UI with pnpm and proxies the API. There is no relay, no second database, and no tile server.
 
-The design target is **2,000 flows/s sustained** and a **30-second burst of 10,000 flows/s** on one machine. While the writer drains at 2,000 flows/s, that burst leaves **240,000** decoded flows queued. The flow queue (200,000) plus the writer queue (80,000) hold that excess. The datagram queue does not. Raw flows are kept for **6 hours** (about 26 GiB at the sustained rate). One-minute and five-minute rollups are kept for **30 days** (about 8 GiB) and are what the charts, the map, and the globe read when the active filters are columns of those rollups. The socket read loop never calls enrichment or SQLite. Providers ship as stubs that return a typed "not configured" result and do no network I/O.
+The design target is **2,000 flows/s sustained** and a **30-second burst of 10,000 flows/s** on one machine. While the writer drains at 2,000 flows/s, that burst leaves **240,000** decoded flows queued. The flow queue (200,000) plus the writer queue (80,000) hold that excess. The datagram queue does not. Raw flows are kept for **6 hours** (about 26 GiB at the sustained rate). One-minute and five-minute rollups are kept for **30 days** (about 8 GiB) and are what the charts, the map, and the globe read when the active filters are columns of those rollups. The socket read loop never calls enrichment or SQLite. GeoIP and reputation ship as stubs that return a typed "not configured" result and do no network I/O. The ASN provider reads a local IPtoASN MMDB when that file is present. Lookup does no network I/O.
 
 ---
 
@@ -1681,7 +1681,7 @@ query, err := store.NewQuery(db)
 srv, err := api.NewServer(cfg.HTTP, query, counters, uiFS)
 ```
 
-The datagram channel is `chan ingest.Datagram`. `main` creates `chan flow.Flow` with capacity `cfg.UDP.FlowQueue`. Decode workers send on that channel. They do not call `Submit`. `writer` is the `flow.Sink` passed only to `Pipeline.Run`. `stub` appears only in this file.
+The datagram channel is `chan ingest.Datagram`. `main` creates `chan flow.Flow` with capacity `cfg.UDP.FlowQueue`. Decode workers send on that channel. They do not call `Submit`. `writer` is the `flow.Sink` passed only to `Pipeline.Run`. GeoIP and reputation stubs are constructed in this file. The ASN database is `internal/enrich/iptoasn`, also constructed here when the cache file exists.
 
 ## Proposed Design, continued
 
@@ -1727,6 +1727,7 @@ asn_ttl = "24h"
 reputation_ttl = "1h"
 lookup_timeout = "500ms"
 cache_entries_per_provider = 100000
+asn_database = ""                # empty: $XDG_CACHE_HOME/vibecollector/iptoasn-asn.mmdb, else $HOME/.cache/vibecollector/iptoasn-asn.mmdb
 
 [enrich.geoip]                   # known, ignored
 [enrich.asn]                     # known, ignored
@@ -2301,7 +2302,7 @@ func (s Stub) Lookup(context.Context, netip.Addr) Result {
 }
 ```
 
-`internal/enrich/stub` imports `context`, `net/netip`, and the provider package. A test loads the package with `golang.org/x/tools/go/packages` and rejects an import whose path is exactly `net`, exactly `net/http`, or exactly `os`, or whose path has prefix `crypto/`. The check compares full paths. A prefix ban on `net` would reject `net/netip`, which the stub needs for `netip.Addr`. The same test rejects an import of `internal/enrich/stub` from `internal/enrich` (the pipeline package). The stub reads no credential and opens no socket. Replacing a stub with a real client means a new type that implements `Provider`, constructed from `main`, passed in the same `[]Provider` slice. `pipeline.go` does not change and does not import the stub package. Configuration does not enable a provider. The enrichment PR replaces the `docs/usage.md` enablement sentence with: a stub is replaced by a client in code; the reserved enrich tables have no effect.
+`internal/enrich/stub` imports `context`, `net/netip`, and the provider package. A test loads the package with `golang.org/x/tools/go/packages` and rejects an import whose path is exactly `net`, exactly `net/http`, or exactly `os`, or whose path has prefix `crypto/`. The check compares full paths. A prefix ban on `net` would reject `net/netip`, which the stub needs for `netip.Addr`. The same test rejects an import of `internal/enrich/stub` from `internal/enrich` (the pipeline package). The stub reads no credential and opens no socket. Replacing a stub with a real client means a new type that implements `Provider`, constructed from `main`, passed in the same `[]Provider` slice. `pipeline.go` does not change and does not import the stub package. The reserved enrich tables are not enable flags. The ASN client is `internal/enrich/iptoasn`. `main` opens `enrich.asn_database` when that path is set. An empty path opens `$XDG_CACHE_HOME/vibecollector/iptoasn-asn.mmdb`, or `$HOME/.cache/vibecollector/iptoasn-asn.mmdb` when `XDG_CACHE_HOME` is unset, empty, or relative. A missing file keeps the ASN stub. GeoIP and reputation stay stubs. `vibecollector-ext-resource-fetch` downloads the MMDB into that cache directory. The systemd unit runs it as `ExecStartPre` before the collector. A failed download does not stop the collector.
 
 Order for each endpoint:
 
@@ -2348,7 +2349,7 @@ The cache value is `{result Result, expiresAt time.Time}`. One LRU per provider,
 | same three kinds for ASN | 24 h | `asn_ttl` |
 | same three kinds for reputation | 1 h | `reputation_ttl` |
 
-`golang.org/x/sync/singleflight` `Group.Do` wraps the whole lookup, and the expiry check is inside `Do`. An expired entry is a miss. Two waiters on a cold or expired key cause one `Lookup`. The test that inserts a value, moves `expiresAt` into the past, and looks up again must call the fake provider a second time while the LRU still has room. A separate assertion inserts the 100,001st key and checks eviction. Process start clears the cache because it is in memory only. At startup, log one line per provider: `geoip provider: not configured, no outbound lookups`. A future non-stub logs `geoip provider enabled: lookups send IP addresses to <name>`.
+`golang.org/x/sync/singleflight` `Group.Do` wraps the whole lookup, and the expiry check is inside `Do`. An expired entry is a miss. Two waiters on a cold or expired key cause one `Lookup`. The test that inserts a value, moves `expiresAt` into the past, and looks up again must call the fake provider a second time while the LRU still has room. A separate assertion inserts the 100,001st key and checks eviction. Process start clears the cache because it is in memory only. At startup, each stub logs `geoip provider: not configured, no outbound lookups`. A missing ASN file logs `asn provider: not configured, <path> is absent`. An open ASN file logs `asn provider enabled: local IPtoASN database <path>`. That lookup stays on this host.
 
 Why these TTLs: a country or origin ASN changes on a database cadence, not per minute. A day bounds how long a replaced database can stay stale without a restart. A reputation flag that sticks for a day is worse than a stale country, so reputation expires in an hour.
 

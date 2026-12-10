@@ -5,10 +5,13 @@ Wants=network-online.target
 
 [Service]
 User=_vibecollector
+# Refresh the local IPtoASN database into the XDG cache. A failed download does not stop the collector.
+ExecStartPre=-/usr/bin/vibecollector-ext-resource-fetch
 ExecStart=/usr/bin/vibecollector
 WorkingDirectory=/var/lib/vibecollector
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
+TimeoutStartSec=180
 TimeoutStopSec=5
 
 [Install]

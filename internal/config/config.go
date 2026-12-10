@@ -138,12 +138,18 @@ type DB struct {
 // no_data, and value. Lookup errors use a fixed one-minute TTL inside the cache.
 // GeoIP, ASN, and Reputation are the reserved nested tables [enrich.geoip],
 // [enrich.asn], and [enrich.reputation]. They are not enable flags.
+// ASNDatabase is the local IPtoASN MMDB path. An empty value leaves the
+// choice to the process: $XDG_CACHE_HOME/vibecollector/iptoasn-asn.mmdb, or
+// $HOME/.cache/vibecollector/iptoasn-asn.mmdb when XDG_CACHE_HOME is unset,
+// empty, or relative. Load stores the path and does not open the file or
+// read the environment. A missing file leaves the ASN provider unconfigured.
 type Enrich struct {
 	GeoIPTTL      time.Duration `toml:"geoip_ttl"`
 	ASNTTL        time.Duration `toml:"asn_ttl"`
 	ReputationTTL time.Duration `toml:"reputation_ttl"`
 	LookupTimeout time.Duration `toml:"lookup_timeout"`
 	CacheEntries  int           `toml:"cache_entries_per_provider"`
+	ASNDatabase   string        `toml:"asn_database"`
 	GeoIP         ReservedTable `toml:"geoip"`
 	ASN           ReservedTable `toml:"asn"`
 	Reputation    ReservedTable `toml:"reputation"`
@@ -196,6 +202,9 @@ func (t *ReservedTable) UnmarshalTOML([]byte) error { return nil }
 // refresh_ttl defaults to 24h. refresh_ttl must be longer than token_ttl.
 // ui_client_id and client_secret are unknown keys.
 // http.api_prefix defaults to /api/v1 when omitted or empty.
+// enrich.asn_database defaults to empty, which means the XDG cache path.
+// A set value is a filesystem path. Load does not open it and does not read
+// XDG_CACHE_HOME or HOME. A path containing NUL, CR, or LF is ErrBadConfig.
 // It returns ErrBadConfig when a duration is invalid, including a
 // non-string value, a negative duration, or an explicit zero on a retention
 // that has a minimum, a queue depth is less than 1, including an explicit
@@ -789,6 +798,9 @@ func validate(c *Config) error {
 	}
 	if err := validatePrefix(c.HTTP.APIPrefix); err != nil {
 		return err
+	}
+	if strings.ContainsAny(c.Enrich.ASNDatabase, "\x00\r\n") {
+		return fmt.Errorf("%w: enrich.asn_database", ErrBadConfig)
 	}
 	return nil
 }

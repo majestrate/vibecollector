@@ -19,7 +19,7 @@ func Default() (*Config, error) {
 // Duration fields implement encoding.TextMarshaler, so each one is a quoted
 // string: a whole number of hours, otherwise minutes, otherwise seconds,
 // otherwise time.Duration.String. An integer nanosecond count is not emitted.
-// Empty public_host and token are included.
+// Empty public_host and token are included. enrich.asn_database is included.
 // Reserved enrich tables are omitted, so Load does not record them on
 // ReservedSeen. The result ends with a newline.
 // A nil c returns an empty string and a nil error.
@@ -111,6 +111,7 @@ type tomlEnrich struct {
 	ReputationTTL durationText `toml:"reputation_ttl"`
 	LookupTimeout durationText `toml:"lookup_timeout"`
 	CacheEntries  int          `toml:"cache_entries_per_provider"`
+	ASNDatabase   string       `toml:"asn_database"`
 }
 
 type tomlLog struct {
@@ -158,6 +159,7 @@ func documentValue(c *Config) tomlDoc {
 			ReputationTTL: durationText(c.Enrich.ReputationTTL),
 			LookupTimeout: durationText(c.Enrich.LookupTimeout),
 			CacheEntries:  c.Enrich.CacheEntries,
+			ASNDatabase:   c.Enrich.ASNDatabase,
 		},
 		Log: tomlLog{Level: c.Log.Level},
 	}
