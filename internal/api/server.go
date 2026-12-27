@@ -69,19 +69,20 @@ var errBadRange = errors.New("bad_range")
 // are not token-gated. base is http.public_host's path, or / when that path is empty.
 // Static files from ui are not gated. Every route is under base.
 type Server struct {
-	listen   string
-	base     string
-	prefix   string
-	oauth    config.OAuth2
-	q        *store.Query
-	clients  *store.DB
-	counters *obs.Counters
-	cache    *Cache
-	ui       fs.FS
-	asn      ASNDirectory
-	dns      *dnshist.Query
-	spec     []byte
-	mux      *http.ServeMux
+	listen    string
+	base      string
+	prefix    string
+	oauth     config.OAuth2
+	q         *store.Query
+	clients   *store.DB
+	counters  *obs.Counters
+	cache     *Cache
+	ui        fs.FS
+	asn       ASNDirectory
+	dns       *dnshist.Query
+	spec      []byte
+	mux       *http.ServeMux
+	cursorKey []byte
 
 	mu      sync.Mutex
 	codes   map[string]authCode
@@ -106,6 +107,7 @@ type authCode struct {
 // asn is the local ASN database. A nil asn leaves GET /asn and POST /asn-backfill
 // unconfigured; they write nothing and return not_configured.
 // A non-positive query-cache TTL or entry cap returns ErrBadCap.
+// clients must already hold the persisted API secret used to seal cursors.
 // The handler does not terminate TLS.
 func NewServer(cfg config.HTTP, oauth config.OAuth2, q *store.Query, clients *store.DB, counters *obs.Counters, ui fs.FS, asn ASNDirectory) (*Server, error) {
 	if q == nil {
@@ -116,6 +118,13 @@ func NewServer(cfg config.HTTP, oauth config.OAuth2, q *store.Query, clients *st
 	}
 	if counters == nil {
 		return nil, fmt.Errorf("%w: counters", ErrNilDep)
+	}
+	cursorKey, err := clients.APISecret()
+	if err != nil {
+		return nil, err
+	}
+	if err := cursorKeyOK(cursorKey); err != nil {
+		return nil, err
 	}
 	prefix := cfg.APIPrefix
 	if prefix == "" {
@@ -143,21 +152,22 @@ func NewServer(cfg config.HTTP, oauth config.OAuth2, q *store.Query, clients *st
 		return nil, err
 	}
 	s := &Server{
-		listen:   cfg.Listen,
-		base:     base,
-		prefix:   innerPrefix,
-		oauth:    oauth,
-		q:        q,
-		clients:  clients,
-		counters: counters,
-		cache:    cache,
-		ui:       ui,
-		asn:      asn,
-		spec:     spec,
-		mux:      http.NewServeMux(),
-		codes:    map[string]authCode{},
-		access:   map[string]accessRec{},
-		refresh:  map[string]refreshRec{},
+		listen:    cfg.Listen,
+		base:      base,
+		prefix:    innerPrefix,
+		oauth:     oauth,
+		q:         q,
+		clients:   clients,
+		counters:  counters,
+		cache:     cache,
+		ui:        ui,
+		asn:       asn,
+		spec:      spec,
+		mux:       http.NewServeMux(),
+		cursorKey: cursorKey,
+		codes:     map[string]authCode{},
+		access:    map[string]accessRec{},
+		refresh:   map[string]refreshRec{},
 	}
 	s.routes()
 	return s, nil
@@ -376,7 +386,16 @@ func (s *Server) cached(w http.ResponseWriter, r *http.Request, load func(contex
 func (s *Server) load(ctx context.Context, name string, f store.Filter) ([]byte, error) {
 	switch name {
 	case "flows":
+		plain, err := openCursor(s.cursorKey, cursorAADFlows, f.Cursor)
+		if err != nil {
+			return nil, store.ErrBadFilter
+		}
+		f.Cursor = plain
 		page, err := s.q.Flows(ctx, f)
+		if err != nil {
+			return nil, err
+		}
+		page.NextCursor, err = sealCursor(s.cursorKey, cursorAADFlows, page.NextCursor)
 		if err != nil {
 			return nil, err
 		}
@@ -890,6 +909,8 @@ func writeQueryErr(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "query_timeout"})
 	case errors.Is(err, store.ErrBadFilter):
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_range"})
+	case errors.Is(err, dnshist.ErrBadFilter):
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_filter"})
 	default:
 		slog.Error("query", "class", "database")
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "query_failed"})

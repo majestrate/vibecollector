@@ -57,6 +57,9 @@ type DB struct {
 	// rawRetention is the horizon Query uses for raw_available_from.
 	// It is not exported. Callers pass it to Open through config.DB.
 	rawRetention time.Duration
+	// apiSecret is the 32-byte ChaCha20-Poly1305 key for REST cursors.
+	// Open creates it once and reloads it on later opens.
+	apiSecret []byte
 	// gate keeps Vacuum from running beside another statement on this pool.
 	gate sqlGate
 	// maxOpen and maxIdle are the pool limits Vacuum restores.
@@ -69,9 +72,10 @@ type DB struct {
 // idle connections. cfg.BusyTimeout is the lock wait placed on
 // every connection as busy_timeout, in milliseconds. Every connection uses
 // the DSN pragmas: journal_mode=WAL, that busy_timeout, synchronous=NORMAL,
-// foreign_keys=ON, temp_store=MEMORY, cache_size=-64000, and
-// wal_autocheckpoint=1000. A one-shot Exec after sql.Open would set those on
-// only one connection of the pool. Open does not bind a socket.
+// foreign_keys=ON, temp_store=MEMORY, cache_size=-64000,
+// mmap_size=268435456, and wal_autocheckpoint=1000. A one-shot Exec after
+// sql.Open would set those on only one connection of the pool. Open does
+// not bind a socket.
 //
 // The result is a pool with goose migrations applied and statements prepared.
 // A migration error is returned and that version is rolled back; the caller
@@ -110,6 +114,10 @@ func Open(cfg config.DB) (*DB, error) {
 	// cond must point at this db.gate.mu. Copying the gate after this sets
 	// the condition on a different mutex.
 	db.gate.cond = sync.NewCond(&db.gate.mu)
+	if err := db.ensureAPISecret(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return db, nil
 }
 
@@ -123,6 +131,7 @@ func (db *DB) Close() error {
 	db.stmts = nil
 	db.stmtText = nil
 	db.deferredSQL = nil
+	db.apiSecret = nil
 	return db.pool.Close()
 }
 
@@ -148,6 +157,7 @@ func dsn(filePath string, busy time.Duration) string {
 		"&_pragma=foreign_keys(1)" +
 		"&_pragma=temp_store(MEMORY)" +
 		"&_pragma=cache_size(-64000)" +
+		"&_pragma=mmap_size(268435456)" +
 		"&_pragma=wal_autocheckpoint(1000)"
 }
 
@@ -178,6 +188,9 @@ func applyMigrations(pool *sql.DB, fsys fs.FS) error {
 	}
 	if _, err := provider.Up(context.Background()); err != nil {
 		return fmt.Errorf("store: migration: %w", err)
+	}
+	if _, err := pool.Exec(`PRAGMA optimize`); err != nil {
+		return fmt.Errorf("store: optimize: %w", err)
 	}
 	return nil
 }

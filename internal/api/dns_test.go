@@ -59,6 +59,42 @@ func TestDNSRoutesAuthAndCIDR(t *testing.T) {
 		t.Fatalf("messages %d %s", len(list.Messages), rr.Body.String())
 	}
 
+	rr = call(s, http.MethodGet, "/api/v1/dns/messages?"+win+"&limit=1", nil, auth)
+	if rr.Code != http.StatusOK {
+		t.Fatal(rr.Code, rr.Body.String())
+	}
+	var first struct {
+		Messages   []dnshist.MessageRow `json:"messages"`
+		NextCursor string               `json:"next_cursor"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &first); err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Messages) != 1 || first.NextCursor == "" {
+		t.Fatalf("first page %s", rr.Body.String())
+	}
+	if first.NextCursor == "1" || first.NextCursor == rr.Body.String() {
+		t.Fatalf("cursor was not sealed: %q", first.NextCursor)
+	}
+	rr = call(s, http.MethodGet, "/api/v1/dns/messages?"+win+"&limit=1&cursor="+first.NextCursor, nil, auth)
+	if rr.Code != http.StatusOK {
+		t.Fatal(rr.Code, rr.Body.String())
+	}
+	var second struct {
+		Messages   []dnshist.MessageRow `json:"messages"`
+		NextCursor string               `json:"next_cursor"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &second); err != nil {
+		t.Fatal(err)
+	}
+	if len(second.Messages) != 1 || second.Messages[0].ID == first.Messages[0].ID {
+		t.Fatalf("second page %s", rr.Body.String())
+	}
+	rr = call(s, http.MethodGet, "/api/v1/dns/messages?"+win+"&cursor=not-a-cursor", nil, auth)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("bad cursor %d %s", rr.Code, rr.Body.String())
+	}
+
 	rr = call(s, http.MethodGet, "/api/v1/dns/addrs?"+win+"&cidr=192.0.2.0/24", nil, auth)
 	if rr.Code != http.StatusOK {
 		t.Fatal(rr.Code, rr.Body.String())

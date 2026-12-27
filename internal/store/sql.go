@@ -53,6 +53,8 @@ type stmts struct {
 	deleteOAuthClient *sql.Stmt
 	listOAuthClients  *sql.Stmt
 	getOAuthSecret    *sql.Stmt
+	getAPISecret      *sql.Stmt
+	insertAPISecret   *sql.Stmt
 
 	insertClientProtocol *sql.Stmt
 	updateClientProtocol *sql.Stmt
@@ -96,6 +98,15 @@ type stmts struct {
 	geoPathsFlows      *sql.Stmt
 	geoPathOther       *sql.Stmt
 	walCheckpoint      *sql.Stmt
+
+	listFlowsReads         flowReadSet
+	timeseriesFlowsReads   flowReadSet
+	talkersFlowsSrcReads   flowReadSet
+	talkersFlowsDstReads   flowReadSet
+	asnsFlowsReads         flowReadSet
+	repFlowsReads          flowReadSet
+	geoCountriesFlowsReads flowReadSet
+	geoPathsFlowsReads     flowReadSet
 }
 
 func loadSQL(name string) (string, error) {
@@ -184,6 +195,8 @@ func prepareAll(pool *sql.DB) (*stmts, map[*sql.Stmt]string, map[string]string, 
 	prep(&s.deleteOAuthClient, "delete_oauth_client.sql")
 	prep(&s.listOAuthClients, "list_oauth_clients.sql")
 	prep(&s.getOAuthSecret, "get_oauth_secret.sql")
+	prep(&s.getAPISecret, "get_api_secret.sql")
+	prep(&s.insertAPISecret, "insert_api_secret.sql")
 	prep(&s.insertClientProtocol, "insert_client_protocol.sql")
 	prep(&s.updateClientProtocol, "update_client_protocol.sql")
 	prep(&s.deleteClientProtocol, "delete_client_protocol.sql")
@@ -204,26 +217,49 @@ func prepareAll(pool *sql.DB) (*stmts, map[*sql.Stmt]string, map[string]string, 
 	prep(&s.updateASNDst, "update_asn_dst.sql")
 	prep(&s.updateASNDstWindow, "update_asn_dst_window.sql")
 	prep(&s.insertASNNamesFromFill, "insert_asn_names_from_fill.sql")
-	prep(&s.listFlows, "list_flows.sql")
 	prep(&s.listExporters, "list_exporters.sql")
 	prep(&s.timeseriesRollup1m, "timeseries_rollup_1m.sql")
 	prep(&s.timeseriesRollup1h, "timeseries_rollup_1h.sql")
-	prep(&s.timeseriesFlows, "timeseries_flows.sql")
 	prep(&s.talkersRollup, "talkers_rollup.sql")
 	prep(&s.talkersOther, "talkers_other.sql")
-	prep(&s.talkersFlowsSrc, "talkers_flows_src.sql")
-	prep(&s.talkersFlowsDst, "talkers_flows_dst.sql")
 	prep(&s.asnsRollup, "asns_rollup.sql")
-	prep(&s.asnsFlows, "asns_flows.sql")
 	prep(&s.repRollup, "rep_rollup.sql")
 	prep(&s.repOther, "rep_other.sql")
-	prep(&s.repFlows, "rep_flows.sql")
 	prep(&s.geoCountriesRollup, "geo_countries_rollup.sql")
 	prep(&s.geoPathsRollup, "geo_paths_rollup.sql")
-	prep(&s.geoCountriesFlows, "geo_countries_flows.sql")
-	prep(&s.geoPathsFlows, "geo_paths_flows.sql")
 	prep(&s.geoPathOther, "geo_path_other.sql")
 	prep(&s.walCheckpoint, "wal_checkpoint.sql")
+	prepReads := func(dst *flowReadSet, base string) {
+		if err != nil {
+			return
+		}
+		var textsRead map[*sql.Stmt]string
+		*dst, textsRead, err = prepareFlowReads(pool, base)
+		if err != nil {
+			return
+		}
+		for stmt, text := range textsRead {
+			texts[stmt] = text
+		}
+	}
+	prepReads(&s.listFlowsReads, "list_flows")
+	prepReads(&s.timeseriesFlowsReads, "timeseries_flows")
+	prepReads(&s.talkersFlowsSrcReads, "talkers_flows_src")
+	prepReads(&s.talkersFlowsDstReads, "talkers_flows_dst")
+	prepReads(&s.asnsFlowsReads, "asns_flows")
+	prepReads(&s.repFlowsReads, "rep_flows")
+	prepReads(&s.geoCountriesFlowsReads, "geo_countries_flows")
+	prepReads(&s.geoPathsFlowsReads, "geo_paths_flows")
+	if err == nil {
+		s.listFlows = s.listFlowsReads[""]
+		s.timeseriesFlows = s.timeseriesFlowsReads[""]
+		s.talkersFlowsSrc = s.talkersFlowsSrcReads[""]
+		s.talkersFlowsDst = s.talkersFlowsDstReads[""]
+		s.asnsFlows = s.asnsFlowsReads[""]
+		s.repFlows = s.repFlowsReads[""]
+		s.geoCountriesFlows = s.geoCountriesFlowsReads[""]
+		s.geoPathsFlows = s.geoPathsFlowsReads[""]
+	}
 	if err != nil {
 		s.close()
 		return nil, nil, nil, err
@@ -245,20 +281,29 @@ func (s *stmts) close() {
 		s.deleteFlows, s.deleteTraffic1m, s.deleteASN1m, s.deleteTalker1m, s.deleteRep1m,
 		s.deleteGeoCountry5m, s.deleteGeoPath5m, s.deleteGeoPathOther5m,
 		s.countOAuthClient, s.putOAuthClient, s.deleteOAuthClient, s.listOAuthClients, s.getOAuthSecret,
+		s.getAPISecret, s.insertAPISecret,
 		s.insertClientProtocol, s.updateClientProtocol, s.deleteClientProtocol, s.getClientProtocol, s.listClientProtocols,
 		s.insertClientService, s.updateClientService, s.deleteClientService, s.getClientService, s.listClientServices,
 		s.asnBackfillAddrs, s.asnBackfillAddrsWindow, s.createASNFill, s.dropASNFill, s.insertASNFill,
 		s.updateASNSrc, s.updateASNSrcWindow, s.updateASNDst, s.updateASNDstWindow, s.insertASNNamesFromFill,
-		s.listFlows, s.listExporters, s.timeseriesRollup1m, s.timeseriesRollup1h, s.timeseriesFlows,
-		s.talkersRollup, s.talkersOther, s.talkersFlowsSrc, s.talkersFlowsDst,
-		s.asnsRollup, s.asnsFlows, s.repRollup, s.repOther, s.repFlows,
-		s.geoCountriesRollup, s.geoPathsRollup, s.geoCountriesFlows, s.geoPathsFlows, s.geoPathOther,
+		s.listExporters, s.timeseriesRollup1m, s.timeseriesRollup1h,
+		s.talkersRollup, s.talkersOther,
+		s.asnsRollup, s.repRollup, s.repOther,
+		s.geoCountriesRollup, s.geoPathsRollup, s.geoPathOther,
 		s.walCheckpoint,
 	} {
 		if stmt != nil {
 			_ = stmt.Close()
 		}
 	}
+	closeFlowReads(s.listFlowsReads)
+	closeFlowReads(s.timeseriesFlowsReads)
+	closeFlowReads(s.talkersFlowsSrcReads)
+	closeFlowReads(s.talkersFlowsDstReads)
+	closeFlowReads(s.asnsFlowsReads)
+	closeFlowReads(s.repFlowsReads)
+	closeFlowReads(s.geoCountriesFlowsReads)
+	closeFlowReads(s.geoPathsFlowsReads)
 }
 
 func (s *stmts) deleteRollup(table string) *sql.Stmt {

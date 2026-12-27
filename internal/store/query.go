@@ -369,15 +369,14 @@ func (q *Query) Flows(ctx context.Context, f Filter) (FlowPage, error) {
 		page.Truncated = true
 		return page, nil
 	}
-	args := []any{f.Start.UnixMilli(), f.End.UnixMilli()}
-	args = append(args, flowFilterArgs(f, true)...)
 	cursorSet := 0
 	if cur.set {
 		// The cursor string is decoded to two integers. Those integers are bound.
 		cursorSet = 1
 	}
-	args = append(args, cursorSet, cur.ms, cur.ms, cur.id, lim+1)
-	rows, err := q.db.stmtQuery(ctx, q.db.stmts.listFlows, args...)
+	suffix := flowReadSuffix(f)
+	args := listFlowsArgs(f, suffix, cursorSet, cur, lim+1)
+	rows, err := q.db.stmtQuery(ctx, q.db.stmts.listFlowsReads.stmt(f), args...)
 	if err != nil {
 		return page, mapErr(ctx, err)
 	}
@@ -694,77 +693,6 @@ func encodeCursor(ms, id int64) string {
 	return base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf("%d,%d", ms, id)))
 }
 
-// flowFilterArgs binds every optional flow filter. An unset filter uses the
-// sentinel that the prepared SQL treats as "match every row".
-func flowFilterArgs(f Filter, repSubstr bool) []any {
-	src, dst := "", ""
-	if f.Src != nil {
-		src = f.Src.String()
-	}
-	if f.Dst != nil {
-		dst = f.Dst.String()
-	}
-	port, srcPort, dstPort := -1, -1, -1
-	if f.Port != nil {
-		port = int(*f.Port)
-	}
-	if f.SrcPort != nil {
-		srcPort = int(*f.SrcPort)
-	}
-	if f.DstPort != nil {
-		dstPort = int(*f.DstPort)
-	}
-	protoMode, proto := 0, 0
-	if f.noProtocol {
-		protoMode = 1
-	} else if f.Proto != nil {
-		protoMode = 2
-		proto = int(*f.Proto)
-	}
-	exporter := ""
-	if f.Exporter != nil {
-		exporter = f.Exporter.String()
-	}
-	country := ""
-	if f.Country != nil {
-		country = *f.Country
-	}
-	asn := int64(-1)
-	if f.ASN != nil {
-		asn = int64(*f.ASN)
-	}
-	reputation := ""
-	repMode := 0
-	if f.Reputation != nil {
-		reputation = *f.Reputation
-		if repSubstr {
-			repMode = 1
-		}
-	}
-	sampled := -1
-	if f.Sampled != nil {
-		sampled = boolInt(*f.Sampled)
-	}
-	return []any{
-		src, src,
-		dst, dst,
-		port, port, port,
-		srcPort, srcPort,
-		dstPort, dstPort,
-		protoMode, protoMode, protoMode, proto,
-		exporter, exporter,
-		country, country, country,
-		asn, asn, asn, asn, asn,
-		reputation, repMode, reputation, reputation, repMode, reputation, reputation,
-		sampled, sampled,
-	}
-}
-
-func flowRangeArgs(f Filter, repSubstr bool) []any {
-	args := []any{f.Start.UnixMilli(), f.End.UnixMilli()}
-	return append(args, flowFilterArgs(f, repSubstr)...)
-}
-
 func timeseriesRollupArgs(f Filter) []any {
 	exporter := ""
 	if f.Exporter != nil {
@@ -842,7 +770,8 @@ func (q *Query) timeseriesRollup(ctx context.Context, f Filter, out Timeseries) 
 }
 
 func (q *Query) timeseriesFlows(ctx context.Context, f Filter, out Timeseries) (Timeseries, error) {
-	pts, err := q.scanPoints(ctx, q.db.stmts.timeseriesFlows, flowRangeArgs(f, true)...)
+	suffix := flowReadSuffix(f)
+	pts, err := q.scanPoints(ctx, q.db.stmts.timeseriesFlowsReads.stmt(f), flowRangeArgsFor(f, suffix, true)...)
 	if err != nil {
 		return out, err
 	}
@@ -937,11 +866,12 @@ func (q *Query) talkersRollup(ctx context.Context, f Filter, by string, lim int,
 }
 
 func (q *Query) talkersFlows(ctx context.Context, f Filter, by string, lim int, out Talkers) (Talkers, error) {
-	stmt := q.db.stmts.talkersFlowsSrc
+	suffix := flowReadSuffix(f)
+	stmt := q.db.stmts.talkersFlowsSrcReads.stmt(f)
 	if by == "dst" {
-		stmt = q.db.stmts.talkersFlowsDst
+		stmt = q.db.stmts.talkersFlowsDstReads.stmt(f)
 	}
-	args := append(flowRangeArgs(f, true), lim)
+	args := append(flowRangeArgsFor(f, suffix, true), lim)
 	rows, err := q.scanTalkers(ctx, stmt, args...)
 	if err != nil {
 		return out, err
@@ -988,10 +918,11 @@ func (q *Query) asnsRollup(ctx context.Context, f Filter, lim int, out ASNs) (AS
 }
 
 func (q *Query) asnsFlows(ctx context.Context, f Filter, lim int, out ASNs) (ASNs, error) {
-	side := flowRangeArgs(f, true)
+	suffix := flowReadSuffix(f)
+	side := flowRangeArgsFor(f, suffix, true)
 	args := append(append([]any{}, side...), side...)
 	args = append(args, lim)
-	rows, err := q.scanASNs(ctx, q.db.stmts.asnsFlows, args...)
+	rows, err := q.scanASNs(ctx, q.db.stmts.asnsFlowsReads.stmt(f), args...)
 	if err != nil {
 		return out, err
 	}
@@ -1046,7 +977,8 @@ func (q *Query) repRollup(ctx context.Context, f Filter, lim int, out Reputation
 }
 
 func (q *Query) repFlows(ctx context.Context, f Filter, lim int, out Reputation) (Reputation, error) {
-	side := flowRangeArgs(f, false)
+	suffix := flowReadSuffix(f)
+	side := flowRangeArgsFor(f, suffix, false)
 	cat := ""
 	if f.Reputation != nil {
 		cat = *f.Reputation
@@ -1054,7 +986,7 @@ func (q *Query) repFlows(ctx context.Context, f Filter, lim int, out Reputation)
 	args := append(append([]any{}, side...), cat, cat)
 	args = append(args, side...)
 	args = append(args, cat, cat, lim)
-	rows, err := q.scanReps(ctx, q.db.stmts.repFlows, args...)
+	rows, err := q.scanReps(ctx, q.db.stmts.repFlowsReads.stmt(f), args...)
 	if err != nil {
 		return out, err
 	}
@@ -1122,7 +1054,8 @@ func (q *Query) geoFlows(ctx context.Context, f Filter, lim int, out Geo) (Geo, 
 	// Country is applied per end below so a peer country is not listed.
 	saved := f.Country
 	f.Country = nil
-	side := flowRangeArgs(f, true)
+	suffix := flowReadSuffix(f)
+	side := flowRangeArgsFor(f, suffix, true)
 	f.Country = saved
 	country := ""
 	if saved != nil {
@@ -1131,7 +1064,7 @@ func (q *Query) geoFlows(ctx context.Context, f Filter, lim int, out Geo) (Geo, 
 	args := append(append([]any{}, side...), country, country)
 	args = append(args, side...)
 	args = append(args, country, country)
-	cRows, err := q.db.stmtQuery(ctx, q.db.stmts.geoCountriesFlows, args...)
+	cRows, err := q.db.stmtQuery(ctx, q.db.stmts.geoCountriesFlowsReads[suffix], args...)
 	if err != nil {
 		return out, mapErr(ctx, err)
 	}
@@ -1140,7 +1073,7 @@ func (q *Query) geoFlows(ctx context.Context, f Filter, lim int, out Geo) (Geo, 
 		return out, err
 	}
 	pargs := append(append([]any{}, side...), country, country, country)
-	pRows, err := q.db.stmtQuery(ctx, q.db.stmts.geoPathsFlows, pargs...)
+	pRows, err := q.db.stmtQuery(ctx, q.db.stmts.geoPathsFlowsReads[suffix], pargs...)
 	if err != nil {
 		return out, mapErr(ctx, err)
 	}

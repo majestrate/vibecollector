@@ -1,0 +1,25 @@
+- semver: "0.1.1-1"
+  date: "2026-12-27T16:39:30Z"
+  packager: "Jeff Becker <jeff@llarp.net>"
+  deb:
+    urgency: medium
+    distributions:
+      - unstable
+  changes:
+    - note: "Build the binaries before make install copies them into place."
+    - note: "Speed up flow and DNS history reads with equality indexes and filter-specific queries."
+    - note: "Page DNS message, address, and failure lists with the same cursor and next_cursor fields as the flow table."
+    - note: "Seal REST list cursors with ChaCha20-Poly1305 using an API secret stored in the collector database."
+- semver: "0.1.0-1"
+  date: "2026-12-27T16:09:24Z"
+  packager: "Jeff Becker <jeff@llarp.net>"
+  deb:
+    urgency: medium
+    distributions:
+      - unstable
+  changes:
+    - note: "Initial release of the NetFlow v5, v9, and IPFIX collector and web UI."
+    - note: "Capture DNS on port 53 into a separate SQLite file and serve that history on the API and DNS page."
+    - note: "Grant CAP_NET_RAW and CAP_NET_ADMIN in the packaged unit, and set those file capabilities on make install."
+    - note: "Keep the package version in internal/version and build the deb and rpm with cmd/build."
+    - note: "Run GitHub CI for lint, unit tests, and packages on main and tags that start with v."

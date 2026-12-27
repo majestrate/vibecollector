@@ -23,12 +23,15 @@ type stmts struct {
 	deleteFailuresBefore *sql.Stmt
 	listSessions         *sql.Stmt
 	listMessages         *sql.Stmt
+	listMessagesSrc      *sql.Stmt
+	listMessagesDst      *sql.Stmt
 	getMessage           *sql.Stmt
 	listQuestions        *sql.Stmt
 	listRecords          *sql.Stmt
 	listNames            *sql.Stmt
 	nameHistory          *sql.Stmt
 	listClients          *sql.Stmt
+	listClientsIface     *sql.Stmt
 	listFailures         *sql.Stmt
 	listAddrs            *sql.Stmt
 }
@@ -73,12 +76,15 @@ func prepareAll(pool *sql.DB) (*stmts, error) {
 	prep(&s.deleteFailuresBefore, "delete_failures_before.sql")
 	prep(&s.listSessions, "list_sessions.sql")
 	prep(&s.listMessages, "list_messages.sql")
+	prep(&s.listMessagesSrc, "list_messages_src.sql")
+	prep(&s.listMessagesDst, "list_messages_dst.sql")
 	prep(&s.getMessage, "get_message.sql")
 	prep(&s.listQuestions, "list_questions.sql")
 	prep(&s.listRecords, "list_records.sql")
 	prep(&s.listNames, "list_names.sql")
 	prep(&s.nameHistory, "name_history.sql")
 	prep(&s.listClients, "list_clients.sql")
+	prep(&s.listClientsIface, "list_clients_iface.sql")
 	prep(&s.listFailures, "list_failures.sql")
 	prep(&s.listAddrs, "list_addrs.sql")
 	if err != nil {
@@ -95,8 +101,8 @@ func (s *stmts) close() {
 	for _, stmt := range []*sql.Stmt{
 		s.beginSession, s.endSession, s.insertFailure, s.insertMessage, s.insertQuestion,
 		s.insertRecord, s.insertAddr, s.deleteMessagesBefore, s.deleteFailuresBefore,
-		s.listSessions, s.listMessages, s.getMessage, s.listQuestions, s.listRecords,
-		s.listNames, s.nameHistory, s.listClients, s.listFailures, s.listAddrs,
+		s.listSessions, s.listMessages, s.listMessagesSrc, s.listMessagesDst, s.getMessage, s.listQuestions, s.listRecords,
+		s.listNames, s.nameHistory, s.listClients, s.listClientsIface, s.listFailures, s.listAddrs,
 	} {
 		if stmt != nil {
 			_ = stmt.Close()

@@ -1,4 +1,4 @@
-.PHONY: clean compile test package
+.PHONY: clean compile test package install
 
 PREFIX  ?= /usr/local
 BINDIR  ?= $(PREFIX)/bin
@@ -55,7 +55,7 @@ clean-bins:
 clean: clean-ui clean-bins clean-package
 	@echo cleaned
 
-install:
+install: build
 	install -d $(DESTDIR)$(BINDIR)
 	install -m 755 $(_OUT)/vibecollector $(DESTDIR)$(BINDIR)/vibecollector
 	$(SUDO) setcap cap_net_raw,cap_net_admin+ep $(DESTDIR)$(BINDIR)/vibecollector

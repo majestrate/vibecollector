@@ -24,7 +24,7 @@ interface MessageRow {
 
 interface MessagePage {
   messages: MessageRow[];
-  next_before_id?: number | string;
+  next_cursor?: string;
 }
 
 interface NameCount {
@@ -152,9 +152,14 @@ export function DNSView(): ReactElement {
   const [tab, setTab] = useState<Tab>("messages");
   const [draft, setDraft] = useState<Draft>(EMPTY_DRAFT);
   const [applied, setApplied] = useState<Draft>(EMPTY_DRAFT);
-  const [beforeID, setBeforeID] = useState("");
+  const rangeKey = `${filters.start}|${filters.end}|${filters.tz}`;
+  const [cursor, setCursor] = useState("");
   const [selectedID, setSelectedID] = useState("");
   const [selectedName, setSelectedName] = useState("");
+
+  useEffect(() => {
+    setCursor("");
+  }, [rangeKey, tab]);
 
   function apply(event: FormEvent): void {
     event.preventDefault();
@@ -170,14 +175,14 @@ export function DNSView(): ReactElement {
       cidr: draft.cidr.trim(),
       section: draft.section,
     });
-    setBeforeID("");
+    setCursor("");
     setSelectedID("");
   }
 
   function clear(): void {
     setDraft(EMPTY_DRAFT);
     setApplied(EMPTY_DRAFT);
-    setBeforeID("");
+    setCursor("");
     setSelectedID("");
     setSelectedName("");
   }
@@ -203,7 +208,7 @@ export function DNSView(): ReactElement {
             className={tab === id ? "on" : ""}
             onClick={() => {
               setTab(id);
-              setBeforeID("");
+              setCursor("");
             }}
           >
             {label}
@@ -286,11 +291,11 @@ export function DNSView(): ReactElement {
       {tab === "messages" ? (
         <MessagesTab
           applied={applied}
-          beforeID={beforeID}
+          cursor={cursor}
           tz={filters.tz}
           selectedID={selectedID}
           onSelect={setSelectedID}
-          onNext={setBeforeID}
+          onCursor={setCursor}
         />
       ) : null}
       {tab === "names" ? (
@@ -298,9 +303,9 @@ export function DNSView(): ReactElement {
       ) : null}
       {tab === "clients" ? <ClientsTab applied={applied} tz={filters.tz} /> : null}
       {tab === "addrs" ? (
-        <AddrsTab applied={applied} beforeID={beforeID} tz={filters.tz} onSelect={setSelectedID} onNext={setBeforeID} />
+        <AddrsTab applied={applied} cursor={cursor} tz={filters.tz} onSelect={setSelectedID} onCursor={setCursor} />
       ) : null}
-      {tab === "failures" ? <FailuresTab applied={applied} beforeID={beforeID} tz={filters.tz} onNext={setBeforeID} /> : null}
+      {tab === "failures" ? <FailuresTab applied={applied} cursor={cursor} tz={filters.tz} onCursor={setCursor} /> : null}
       {tab === "sessions" ? <SessionsTab tz={filters.tz} /> : null}
       {selectedID && tab === "addrs" ? <MessageDetailPanel id={selectedID} tz={filters.tz} /> : null}
     </section>
@@ -309,18 +314,18 @@ export function DNSView(): ReactElement {
 
 function MessagesTab({
   applied,
-  beforeID,
+  cursor,
   tz,
   selectedID,
   onSelect,
-  onNext,
+  onCursor,
 }: {
   applied: Draft;
-  beforeID: string;
+  cursor: string;
   tz: string;
   selectedID: string;
   onSelect: (id: string) => void;
-  onNext: (id: string) => void;
+  onCursor: (cursor: string) => void;
 }): ReactElement {
   const query = useGET<MessagePage>(
     "/dns/messages",
@@ -334,7 +339,7 @@ function MessagesTab({
       src: applied.src || undefined,
       dst: applied.dst || undefined,
       limit: "100",
-      before_id: beforeID || undefined,
+      cursor: cursor || undefined,
     },
     { rangeOnly: true },
   );
@@ -384,13 +389,13 @@ function MessagesTab({
           </table>
         ) : null}
         <div className="row">
-          <button type="button" onClick={() => onNext("")} disabled={!beforeID}>
+          <button type="button" onClick={() => onCursor("")} disabled={!cursor}>
             First page
           </button>
           <button
             type="button"
-            onClick={() => onNext(asText(query.data?.next_before_id))}
-            disabled={!query.data?.next_before_id}
+            onClick={() => onCursor(query.data?.next_cursor ?? "")}
+            disabled={!query.data?.next_cursor}
           >
             Next
           </button>
@@ -537,18 +542,18 @@ function ClientsTab({ applied, tz }: { applied: Draft; tz: string }): ReactEleme
 
 function AddrsTab({
   applied,
-  beforeID,
+  cursor,
   tz,
   onSelect,
-  onNext,
+  onCursor,
 }: {
   applied: Draft;
-  beforeID: string;
+  cursor: string;
   tz: string;
   onSelect: (id: string) => void;
-  onNext: (id: string) => void;
+  onCursor: (cursor: string) => void;
 }): ReactElement {
-  const query = useGET<{ addrs: AddrRow[]; next_before_id?: number | string; cidr?: string; qtype?: string }>(
+  const query = useGET<{ addrs: AddrRow[]; next_cursor?: string; cidr?: string; qtype?: string }>(
     "/dns/addrs",
     {
       cidr: applied.cidr || undefined,
@@ -556,7 +561,7 @@ function AddrsTab({
       iface: applied.iface || undefined,
       section: applied.section || undefined,
       limit: "100",
-      before_id: beforeID || undefined,
+      cursor: cursor || undefined,
     },
     { rangeOnly: true, enabled: applied.cidr !== "" },
   );
@@ -607,10 +612,10 @@ function AddrsTab({
         </table>
       ) : null}
       <div className="row">
-        <button type="button" onClick={() => onNext("")} disabled={!beforeID}>
+        <button type="button" onClick={() => onCursor("")} disabled={!cursor}>
           First page
         </button>
-        <button type="button" onClick={() => onNext(asText(query.data?.next_before_id))} disabled={!query.data?.next_before_id}>
+        <button type="button" onClick={() => onCursor(query.data?.next_cursor ?? "")} disabled={!query.data?.next_cursor}>
           Next
         </button>
       </div>
@@ -620,18 +625,18 @@ function AddrsTab({
 
 function FailuresTab({
   applied,
-  beforeID,
+  cursor,
   tz,
-  onNext,
+  onCursor,
 }: {
   applied: Draft;
-  beforeID: string;
+  cursor: string;
   tz: string;
-  onNext: (id: string) => void;
+  onCursor: (cursor: string) => void;
 }): ReactElement {
-  const query = useGET<{ failures: FailureRow[]; next_before_id?: number | string }>(
+  const query = useGET<{ failures: FailureRow[]; next_cursor?: string }>(
     "/dns/failures",
-    { iface: applied.iface || undefined, limit: "100", before_id: beforeID || undefined },
+    { iface: applied.iface || undefined, limit: "100", cursor: cursor || undefined },
     { rangeOnly: true },
   );
   const rows = query.data?.failures ?? [];
@@ -663,17 +668,10 @@ function FailuresTab({
         </table>
       ) : null}
       <div className="row">
-        <button type="button" onClick={() => onNext("")} disabled={!beforeID}>
+        <button type="button" onClick={() => onCursor("")} disabled={!cursor}>
           First page
         </button>
-        <button
-          type="button"
-          onClick={() => {
-            const last = rows[rows.length - 1];
-            if (last) onNext(asText(last.id));
-          }}
-          disabled={rows.length < 100}
-        >
+        <button type="button" onClick={() => onCursor(query.data?.next_cursor ?? "")} disabled={!query.data?.next_cursor}>
           Next
         </button>
       </div>

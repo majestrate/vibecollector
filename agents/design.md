@@ -2630,7 +2630,7 @@ The UI's `fetch` is same-origin and sends no `Authorization` header. It does not
 
 ## API
 
-Base URL is the HTTP listener. JSON only. The nine flow and aggregate routes are `GET`. There is no write API for collected flows. SQL text for those reads is constant and lives in `store.Query`. Every filter value is a bound parameter. The cursor string is decoded to two integers and those integers are bound; they are not concatenated into the SQL. `query.go` does not import `net/http`. The handler in `api.Server` parses the URL into `store.Filter` and calls `Cache.Do`. The load function calls one `Query` method and encodes the body, and it returns `FilterError` so the 400 is not stored.
+Base URL is the HTTP listener. JSON only. The nine flow and aggregate routes are `GET`. There is no write API for collected flows. SQL text for those reads is constant and lives in `store.Query`. Every filter value is a bound parameter. The API decrypts the cursor with the persisted API secret, then the keyset is decoded to two integers and those integers are bound; they are not concatenated into the SQL. `query.go` does not import `net/http`. The handler in `api.Server` parses the URL into `store.Filter` and calls `Cache.Do`. The load function calls one `Query` method and encodes the body, and it returns `FilterError` so the 400 is not stored.
 
 Protocol and service names are the write exception. Each registered OAuth client has additive rows in `client_protocol` and `client_service`. The bearer token's client is the only scope. The URL does not carry a client id. `GET` and `POST /api/v1/protocols`, `GET`, `PUT`, and `DELETE /api/v1/protocols/{name}`, and the same shape for `/api/v1/services` and `/api/v1/services/{name}/{transport}` read and write that client's rows. `GET /api/v1/protocol` and `GET /api/v1/service` resolve a name or number through `netdb.Load` of a `store.NetFS`. That filesystem opens only `etc/protocols` and `etc/services`. It reads the host file, then appends the client's rows. A row is a name, a number or port, a protocol token, and aliases. A path is rejected and is not a column. The host entry wins when that official name is already in the host file. Deleting the OAuth client deletes its rows. The public client `vibecollector-ui` can write a row only after it has an `oauth_client` row.
 
@@ -2689,7 +2689,7 @@ A filter is native when the rollup's primary key can express it. Any other activ
 
 If a rollup route has no unsupported filter, it reads the rollup and sets `source` to `"rollup"`. Sampled and unsampled traffic stay in separate series.
 
-If any unsupported filter is set and the entire `[start, end)` has `start >= raw_available_from` (`now - raw_retention`), the route aggregates eligible `flows` in that window and sets `source` to `"flows"`. The scan uses `idx_flows_start`, or `idx_flows_src` / `idx_flows_dst` / `idx_flows_exporter` when that equality is present. Parameters are bound. `QueryContext` is canceled at 5 seconds. On cancel the response is **503** `{"error":"query_timeout"}`. It is not a partial body and it is not the unfiltered rollup. The flows fallback applies the same eligibility rule as the writer: `total` and `l4_payload` do not enter the summed octets.
+If any unsupported filter is set and the entire `[start, end)` has `start >= raw_available_from` (`now - raw_retention`), the route aggregates eligible `flows` in that window and sets `source` to `"flows"`. The scan uses `idx_flows_start`, or the matching equality index when src, dst, exporter, protocol, port, country, or ASN is set. Each of those filters has its own prepared statement so the bound equality can use that index. Parameters are bound. `QueryContext` is canceled at 5 seconds. On cancel the response is **503** `{"error":"query_timeout"}`. It is not a partial body and it is not the unfiltered rollup. The flows fallback applies the same eligibility rule as the writer: `total` and `l4_payload` do not enter the summed octets.
 
 If any unsupported filter is set and `start < raw_available_from`, the response is **400**:
 
@@ -2731,7 +2731,7 @@ The route does not drop the filter and serve the rollup. Long-range filtered cha
 }
 ```
 
-`/api/v1/flows`. Outcome strings are `not_configured`, `no_data`, `error`, `value`, or `skipped`. `bgp_src_as` and `bgp_dst_as` are present when the export carried them. The top-level `start`, `end`, `tz`, and `boundary_adjusted` are the query range, the same four fields every other range response echoes. Each flow's `start` and `end` are that flow's times. The cursor is `base64.RawURLEncoding` of the ASCII bytes of `fmt.Sprintf("%d,%d", flow_start_ms, id)`. The example cursor below is that encoding of `1794182400000,42`.
+`/api/v1/flows`. Outcome strings are `not_configured`, `no_data`, `error`, `value`, or `skipped`. `bgp_src_as` and `bgp_dst_as` are present when the export carried them. The top-level `start`, `end`, `tz`, and `boundary_adjusted` are the query range, the same four fields every other range response echoes. Each flow's `start` and `end` are that flow's times. The keyset inside the cursor is `fmt.Sprintf("%d,%d", flow_start_ms, id)`. The API seals that text with ChaCha20-Poly1305 using the 32-byte secret stored in `api_secret`. `next_cursor` is `base64.RawURLEncoding` of nonce || ciphertext || tag. DNS message, address, and failure lists use the same cursor fields. Their keyset is `fmt.Sprintf("%d,%d", ts_ms, id)`, and those lists stay newest first.
 
 ```json
 {
@@ -2772,7 +2772,7 @@ The route does not drop the filter and serve the rollup. Long-range filtered cha
       "dst_rep": "skipped"
     }
   ],
-  "next_cursor": "MTc5NDE4MjQwMDAwMCw0Mg"
+  "next_cursor": "cursor-token"
 }
 ```
 
@@ -2877,7 +2877,7 @@ SQLite is the system of record for flows, exporter counters, and rollups. It is 
 Open with a DSN that applies pragmas on every connection. A one-shot `Exec` after `sql.Open` hits one connection of the pool. `journal_mode=WAL` would still stick in the file. `synchronous`, `busy_timeout`, `cache_size`, `foreign_keys`, and `temp_store` would not. `modernc.org/sqlite` applies `_pragma` for each new connection:
 
 ```text
-file:vibecollector.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-64000)&_pragma=wal_autocheckpoint(1000)
+file:vibecollector.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-64000)&_pragma=mmap_size(268435456)&_pragma=wal_autocheckpoint(1000)
 ```
 
 `busy_timeout` in the DSN is the millisecond value of `[db] busy_timeout` (default 5000). The path is `[db] path`. `sql.Open("sqlite", dsn)` uses driver name `sqlite`. Then `SetMaxOpenConns(4)`. A test opens a second connection from the same `*sql.DB` and reads `synchronous` as `NORMAL` (value 1) and `busy_timeout` as non-zero.
@@ -2886,7 +2886,7 @@ file:vibecollector.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_prag
 
 `go.mod` requires `modernc.org/sqlite` v1.62.0 and pins `modernc.org/libc` to the version goose and that sqlite module require. Libc is not left as a floating transitive module.
 
-Migrations: `internal/store/migrations/001_init.sql` is the DDL in this section, including `flow_direction`, `octet_semantics`, and `clock_clamped`. Goose applies each `-- +goose Up` file in one transaction and records the version in `goose_db_version`. A failure rolls that version back and the process exits without serving. Re-opening is a no-op when the version is present. A database that still has `schema_migrations` from the previous runner is adopted into `goose_db_version` before goose runs, so 001 is not applied again. Migrations are forward-only. Later pull requests add a new `NNN_*.sql` only for a change discovered after 001 has merged. They do not edit a merged 001. `002_oauth_clients.sql` stores OAuth clients. `003_client_netdb.sql` stores each client's additive protocol and service rows. Those tables reference `oauth_client` and delete their rows with the client. They have no filesystem path column. DNS history uses the same goose runner on its own file, with `internal/dnshist/migrations/001_init.sql`.
+Migrations: `internal/store/migrations/001_init.sql` is the DDL in this section, including `flow_direction`, `octet_semantics`, and `clock_clamped`. Goose applies each `-- +goose Up` file in one transaction and records the version in `goose_db_version`. A failure rolls that version back and the process exits without serving. Re-opening is a no-op when the version is present. A database that still has `schema_migrations` from the previous runner is adopted into `goose_db_version` before goose runs, so 001 is not applied again. Migrations are forward-only. Later pull requests add a new `NNN_*.sql` only for a change discovered after 001 has merged. They do not edit a merged 001. `002_oauth_clients.sql` stores OAuth clients. `003_client_netdb.sql` stores each client's additive protocol and service rows. Those tables reference `oauth_client` and delete their rows with the client. They have no filesystem path column. `005_api_secret.sql` stores the 32-byte ChaCha20-Poly1305 key used to seal REST cursors. DNS history uses the same goose runner on its own file, with `internal/dnshist/migrations/001_init.sql`.
 
 ```sql
 CREATE TABLE flows (
@@ -2956,6 +2956,15 @@ CREATE INDEX idx_flows_start    ON flows(flow_start_ms, id);
 CREATE INDEX idx_flows_src      ON flows(src, flow_start_ms);
 CREATE INDEX idx_flows_dst      ON flows(dst, flow_start_ms);
 CREATE INDEX idx_flows_exporter ON flows(exporter, flow_start_ms);
+CREATE INDEX idx_flows_proto ON flows(ip_proto, flow_start_ms);
+CREATE INDEX idx_flows_src_port ON flows(src_port, flow_start_ms);
+CREATE INDEX idx_flows_dst_port ON flows(dst_port, flow_start_ms);
+CREATE INDEX idx_flows_src_country ON flows(src_country, flow_start_ms);
+CREATE INDEX idx_flows_dst_country ON flows(dst_country, flow_start_ms);
+CREATE INDEX idx_flows_src_asn ON flows(src_asn, flow_start_ms);
+CREATE INDEX idx_flows_dst_asn ON flows(dst_asn, flow_start_ms);
+CREATE INDEX idx_flows_bgp_src_as ON flows(bgp_src_as, flow_start_ms);
+CREATE INDEX idx_flows_bgp_dst_as ON flows(bgp_dst_as, flow_start_ms);
 
 CREATE TABLE exporters (
   exporter         TEXT NOT NULL,
@@ -3453,7 +3462,7 @@ Each PR merges on its own. Tests land in the PR that introduces the behavior. `d
 - **Files:** `internal/store/query.go`, `internal/api/server.go`, `internal/api/qcache.go`, `internal/decode/calendar.go`, `internal/api/api_test.go`.
 - **Depends on:** PR 9 and PR 10.
 - **Freezes:** `store.Query` (`Flows`, `Timeseries`, `Talkers`, `ASNs`, `Reputation`, `Geo`, `Exporters`), `store.Filter`, `decode.CalendarDay`, `api.Server`, and `api.Cache`. `query.go` does not import `net/http`. The handler calls `Cache.Do`. The load function calls `Query` and encodes the structs. `load` returns `FilterError` so the 400 is not stored. The UI calls the HTTP routes, not `Query`.
-- **Changes:** All `/api/v1` routes. JSON bodies from the API section. Keyset cursor is RawURLEncoding of `flow_start_ms,id`, decoded to bound parameters. Filter matrix: native rollup, or `source: "flows"`, or 400 `filter_outside_raw`. Timeseries series split on `sampled`. Calendar `day` and `tz` with `boundary_adjusted`. Geo cap of 100. Token check. Query LRU. Five-second `QueryContext` deadline.
+- **Changes:** All `/api/v1` routes. JSON bodies from the API section. Keyset cursor is a ChaCha20-Poly1305 token over `flow_start_ms,id`, decrypted and decoded to bound parameters. The API secret is created once in `api_secret` and reused after restart. Filter matrix: native rollup, or `source: "flows"`, or 400 `filter_outside_raw`. Timeseries series split on `sampled`. Calendar `day` and `tz` with `boundary_adjusted`. Geo cap of 100. Token check. Query LRU. Five-second `QueryContext` deadline.
 - **Docs:** curl examples for `day` and `tz`, the filter error sentence, and the proxy `Authorization` snippet.
 - **Tests:** filter consistency, geo aggregate, sampling JSON contract, the four New York instants, 401 on a non-loopback listener without a bearer header, loopback without a header returns 200. A test that `store` does not import `net/http`.
 

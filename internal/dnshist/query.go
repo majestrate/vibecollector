@@ -4,11 +4,16 @@ import (
 	"context"
 	"database/sql"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/netip"
+	"strconv"
 	"strings"
 	"time"
 )
+
+// ErrBadFilter means a DNS list cursor cannot be applied.
+var ErrBadFilter = errors.New("dnshist: bad filter")
 
 // Query reads DNS history through the statements prepared at Open.
 // It does not write rows.
@@ -66,18 +71,27 @@ type MessageRow struct {
 // MessageFilter selects rows for Messages.
 type MessageFilter struct {
 	Range
-	Name     string
-	QType    *uint16
-	QR       string
-	RCode    *uint8
-	Iface    string
-	Proto    string
-	Src      string
-	Dst      string
-	DNSID    *uint16
-	Paired   *bool
-	Limit    int
-	BeforeID int64
+	Name   string
+	QType  *uint16
+	QR     string
+	RCode  *uint8
+	Iface  string
+	Proto  string
+	Src    string
+	Dst    string
+	DNSID  *uint16
+	Paired *bool
+	Limit  int
+	Cursor string
+}
+
+// MessagePage is one keyset page of DNS messages.
+// NextCursor is the plaintext keyset for the next page, or empty when
+// there is no next page. The API encrypts that string before it leaves
+// the daemon.
+type MessagePage struct {
+	Messages   []MessageRow
+	NextCursor string
 }
 
 // MessageDetail is one message with questions and records.
@@ -175,13 +189,29 @@ type AddrRow struct {
 // AddrFilter selects dns_addr rows.
 type AddrFilter struct {
 	Range
-	Prefix   netip.Prefix
-	QType    *uint16
-	Section  string
-	Name     string
-	Iface    string
-	Limit    int
-	BeforeID int64
+	Prefix  netip.Prefix
+	QType   *uint16
+	Section string
+	Name    string
+	Iface   string
+	Limit   int
+	Cursor  string
+}
+
+// AddrPage is one keyset page of A or AAAA records.
+// NextCursor is the plaintext keyset for the next page, or empty when
+// there is no next page.
+type AddrPage struct {
+	Addrs      []AddrRow
+	NextCursor string
+}
+
+// FailurePage is one keyset page of parse failures.
+// NextCursor is the plaintext keyset for the next page, or empty when
+// there is no next page.
+type FailurePage struct {
+	Failures   []FailureRow
+	NextCursor string
 }
 
 // Sessions lists capture runs, newest first.
@@ -212,10 +242,19 @@ func (q *Query) Sessions(ctx context.Context, limit int) ([]Session, error) {
 	return out, rows.Err()
 }
 
-// Messages lists DNS messages in the range.
-func (q *Query) Messages(ctx context.Context, f MessageFilter) ([]MessageRow, error) {
+// Messages lists DNS messages in the range, newest first.
+// Cursor is the plaintext keyset from a previous NextCursor.
+// A cursor that is not two decimal integers returns ErrBadFilter.
+// The page holds at most Limit rows. NextCursor is set when another
+// matching row exists after that page.
+func (q *Query) Messages(ctx context.Context, f MessageFilter) (MessagePage, error) {
+	page := MessagePage{Messages: []MessageRow{}}
 	if f.Limit <= 0 {
 		f.Limit = 100
+	}
+	cursorSet, cursorID, err := parseDNSCursor(f.Cursor)
+	if err != nil {
+		return page, err
 	}
 	qr := -1
 	switch f.QR {
@@ -256,33 +295,69 @@ func (q *Query) Messages(ctx context.Context, f MessageFilter) ([]MessageRow, er
 	if f.QType != nil {
 		qtype = int(*f.QType)
 	}
-	rows, err := q.db.stmts.listMessages.QueryContext(ctx,
-		f.Start.UTC().Format(time.RFC3339Nano), f.End.UTC().Format(time.RFC3339Nano),
-		f.BeforeID, f.BeforeID,
-		f.Iface, f.Iface,
-		f.Proto, f.Proto,
-		f.Src, f.Src,
-		f.Dst, f.Dst,
-		dnsID, dnsID,
-		qr, qr,
-		rcode, rcode,
-		paired, paired, paired,
-		name, suffix, like, like, suffix, exact, exact,
-		qtype, qtype,
-		f.Limit,
-	)
+	start := f.Start.UTC().Format(time.RFC3339Nano)
+	end := f.End.UTC().Format(time.RFC3339Nano)
+	var rows *sql.Rows
+	switch {
+	case f.Src != "":
+		rows, err = q.db.stmts.listMessagesSrc.QueryContext(ctx,
+			f.Src, start, end,
+			cursorSet, cursorID,
+			f.Iface, f.Iface,
+			f.Proto, f.Proto,
+			f.Dst, f.Dst,
+			dnsID, dnsID,
+			qr, qr,
+			rcode, rcode,
+			paired, paired, paired,
+			name, suffix, like, like, suffix, exact, exact,
+			qtype, qtype,
+			f.Limit+1,
+		)
+	case f.Dst != "":
+		rows, err = q.db.stmts.listMessagesDst.QueryContext(ctx,
+			f.Dst, start, end,
+			cursorSet, cursorID,
+			f.Iface, f.Iface,
+			f.Proto, f.Proto,
+			f.Src, f.Src,
+			dnsID, dnsID,
+			qr, qr,
+			rcode, rcode,
+			paired, paired, paired,
+			name, suffix, like, like, suffix, exact, exact,
+			qtype, qtype,
+			f.Limit+1,
+		)
+	default:
+		rows, err = q.db.stmts.listMessages.QueryContext(ctx,
+			start, end,
+			cursorSet, cursorID,
+			f.Iface, f.Iface,
+			f.Proto, f.Proto,
+			f.Src, f.Src,
+			f.Dst, f.Dst,
+			dnsID, dnsID,
+			qr, qr,
+			rcode, rcode,
+			paired, paired, paired,
+			name, suffix, like, like, suffix, exact, exact,
+			qtype, qtype,
+			f.Limit+1,
+		)
+	}
 	if err != nil {
-		return nil, err
+		return page, err
 	}
 	defer rows.Close()
-	var out []MessageRow
+	var prevMS, prevID int64
 	for rows.Next() {
 		var row MessageRow
 		var qr int
 		var rcode sql.NullInt64
 		var qid sql.NullInt64
 		if err := rows.Scan(&row.ID, &row.TS, &row.Iface, &row.Proto, &row.Src, &row.Sport, &row.Dst, &row.Dport, &row.DNSID, &qr, &rcode, &qid, &row.QName, &row.QType); err != nil {
-			return nil, err
+			return page, err
 		}
 		if qr == 1 {
 			row.QR = "response"
@@ -296,12 +371,17 @@ func (q *Query) Messages(ctx context.Context, f MessageFilter) ([]MessageRow, er
 		if qid.Valid {
 			row.QueryMessageID = &qid.Int64
 		}
-		out = append(out, row)
+		if len(page.Messages) == f.Limit {
+			page.NextCursor = encodeDNSCursor(prevMS, prevID)
+			break
+		}
+		page.Messages = append(page.Messages, row)
+		prevMS, prevID = cursorMillis(row.TS), row.ID
 	}
-	if out == nil {
-		out = []MessageRow{}
+	if err := rows.Err(); err != nil {
+		return page, err
 	}
-	return out, rows.Err()
+	return page, nil
 }
 
 // Message returns one message. ok is false when id is absent.
@@ -466,9 +546,15 @@ func (q *Query) Clients(ctx context.Context, r Range, iface string, limit int) (
 	if limit <= 0 {
 		limit = 100
 	}
-	rows, err := q.db.stmts.listClients.QueryContext(ctx,
-		r.Start.UTC().Format(time.RFC3339Nano), r.End.UTC().Format(time.RFC3339Nano),
-		iface, iface, limit)
+	start := r.Start.UTC().Format(time.RFC3339Nano)
+	end := r.End.UTC().Format(time.RFC3339Nano)
+	var rows *sql.Rows
+	var err error
+	if iface != "" {
+		rows, err = q.db.stmts.listClientsIface.QueryContext(ctx, iface, start, end, limit)
+	} else {
+		rows, err = q.db.stmts.listClients.QueryContext(ctx, start, end, iface, iface, limit)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -484,36 +570,58 @@ func (q *Query) Clients(ctx context.Context, r Range, iface string, limit int) (
 	return out, rows.Err()
 }
 
-// Failures lists parse failures in the range.
-func (q *Query) Failures(ctx context.Context, r Range, iface string, limit int, before int64) ([]FailureRow, error) {
+// Failures lists parse failures in the range, newest first.
+// cursor is the plaintext keyset from a previous NextCursor.
+// A cursor that is not two decimal integers returns ErrBadFilter.
+func (q *Query) Failures(ctx context.Context, r Range, iface string, limit int, cursor string) (FailurePage, error) {
+	page := FailurePage{Failures: []FailureRow{}}
 	if limit <= 0 {
 		limit = 100
 	}
+	cursorSet, cursorID, err := parseDNSCursor(cursor)
+	if err != nil {
+		return page, err
+	}
 	rows, err := q.db.stmts.listFailures.QueryContext(ctx,
 		r.Start.UTC().Format(time.RFC3339Nano), r.End.UTC().Format(time.RFC3339Nano),
-		before, before, iface, iface, limit)
+		cursorSet, cursorID, iface, iface, limit+1)
 	if err != nil {
-		return nil, err
+		return page, err
 	}
 	defer rows.Close()
-	out := []FailureRow{}
+	var prevMS, prevID int64
 	for rows.Next() {
 		var f FailureRow
 		if err := rows.Scan(&f.ID, &f.TS, &f.Iface, &f.Reason, &f.Src, &f.Dst); err != nil {
-			return nil, err
+			return page, err
 		}
-		out = append(out, f)
+		if len(page.Failures) == limit {
+			page.NextCursor = encodeDNSCursor(prevMS, prevID)
+			break
+		}
+		page.Failures = append(page.Failures, f)
+		prevMS, prevID = cursorMillis(f.TS), f.ID
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return page, err
+	}
+	return page, nil
 }
 
-// Addrs lists A or AAAA records whose address is inside f.Prefix.
-func (q *Query) Addrs(ctx context.Context, f AddrFilter) ([]AddrRow, error) {
+// Addrs lists A or AAAA records whose address is inside f.Prefix, newest first.
+// Cursor is the plaintext keyset from a previous NextCursor.
+// A cursor that is not two decimal integers returns ErrBadFilter.
+func (q *Query) Addrs(ctx context.Context, f AddrFilter) (AddrPage, error) {
+	page := AddrPage{Addrs: []AddrRow{}}
 	if f.Limit <= 0 {
 		f.Limit = 100
 	}
 	if !f.Prefix.IsValid() {
-		return nil, fmt.Errorf("dnshist: invalid prefix")
+		return page, fmt.Errorf("dnshist: invalid prefix")
+	}
+	cursorSet, cursorID, err := parseDNSCursor(f.Cursor)
+	if err != nil {
+		return page, err
 	}
 	prefix := f.Prefix.Masked()
 	family := 6
@@ -533,25 +641,25 @@ func (q *Query) Addrs(ctx context.Context, f AddrFilter) ([]AddrRow, error) {
 	rows, err := q.db.stmts.listAddrs.QueryContext(ctx,
 		f.Start.UTC().Format(time.RFC3339Nano), f.End.UTC().Format(time.RFC3339Nano),
 		family, first, last,
-		f.BeforeID, f.BeforeID,
+		cursorSet, cursorID,
 		section, section, section,
 		name, name,
 		f.Iface, f.Iface,
 		qtype, qtype,
-		f.Limit,
+		f.Limit+1,
 	)
 	if err != nil {
-		return nil, err
+		return page, err
 	}
 	defer rows.Close()
-	out := []AddrRow{}
+	var prevMS, prevID int64
 	for rows.Next() {
 		var row AddrRow
 		var qid sql.NullInt64
 		var rtype int
 		var rcode sql.NullInt64
 		if err := rows.Scan(&row.ID, &row.TS, &row.Iface, &row.MessageID, &qid, &row.QName, &row.Name, &rtype, &row.TTL, &row.Addr, &rcode); err != nil {
-			return nil, err
+			return page, err
 		}
 		row.RType = TypeName(uint16(rtype))
 		if qid.Valid {
@@ -561,9 +669,54 @@ func (q *Query) Addrs(ctx context.Context, f AddrFilter) ([]AddrRow, error) {
 			name := RCodeName(uint8(rcode.Int64))
 			row.RCode = &name
 		}
-		out = append(out, row)
+		if len(page.Addrs) == f.Limit {
+			page.NextCursor = encodeDNSCursor(prevMS, prevID)
+			break
+		}
+		page.Addrs = append(page.Addrs, row)
+		prevMS, prevID = cursorMillis(row.TS), row.ID
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return page, err
+	}
+	return page, nil
+}
+
+// parseDNSCursor decodes the plaintext keyset "{ts_ms},{id}".
+// An empty cursor is unset. The two integers are bound; they are not
+// interpolated into SQL.
+func parseDNSCursor(s string) (set int, id int64, err error) {
+	if s == "" {
+		return 0, 0, nil
+	}
+	a, b, ok := strings.Cut(s, ",")
+	if !ok {
+		return 0, 0, ErrBadFilter
+	}
+	ms, err := strconv.ParseInt(a, 10, 64)
+	if err != nil || strconv.FormatInt(ms, 10) != a {
+		return 0, 0, ErrBadFilter
+	}
+	id, err = strconv.ParseInt(b, 10, 64)
+	if err != nil || strconv.FormatInt(id, 10) != b || id < 1 {
+		return 0, 0, ErrBadFilter
+	}
+	return 1, id, nil
+}
+
+func encodeDNSCursor(ms, id int64) string {
+	return fmt.Sprintf("%d,%d", ms, id)
+}
+
+func cursorMillis(ts string) int64 {
+	t, err := time.Parse(time.RFC3339Nano, ts)
+	if err != nil {
+		t, err = time.Parse(time.RFC3339, ts)
+	}
+	if err != nil {
+		return 0
+	}
+	return t.UnixMilli()
 }
 
 func prefixBounds(p netip.Prefix) (first, last []byte) {

@@ -31,6 +31,9 @@ func applyMigrations(pool *sql.DB) error {
 	if _, err := provider.Up(context.Background()); err != nil {
 		return fmt.Errorf("dnshist: migration: %w", err)
 	}
+	if _, err := pool.Exec(`PRAGMA optimize`); err != nil {
+		return fmt.Errorf("dnshist: optimize: %w", err)
+	}
 	return nil
 }
 

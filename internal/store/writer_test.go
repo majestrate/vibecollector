@@ -705,7 +705,16 @@ func avgFlowBytes(t *testing.T, db *DB) (float64, bool) {
 		   OR name = 'idx_flows_start'
 		   OR name = 'idx_flows_src'
 		   OR name = 'idx_flows_dst'
-		   OR name = 'idx_flows_exporter'`).Scan(&bytes)
+		   OR name = 'idx_flows_exporter'
+		   OR name = 'idx_flows_proto'
+		   OR name = 'idx_flows_src_port'
+		   OR name = 'idx_flows_dst_port'
+		   OR name = 'idx_flows_src_country'
+		   OR name = 'idx_flows_dst_country'
+		   OR name = 'idx_flows_src_asn'
+		   OR name = 'idx_flows_dst_asn'
+		   OR name = 'idx_flows_bgp_src_as'
+		   OR name = 'idx_flows_bgp_dst_as'`).Scan(&bytes)
 	if err != nil || !bytes.Valid {
 		t.Logf("dbstat: %v", err)
 		return 0, false

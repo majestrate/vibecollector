@@ -67,16 +67,25 @@ func (s *Server) handleDNSMessages(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_filter"})
 		return
 	}
-	rows, err := s.dns.Messages(r.Context(), f)
+	plain, err := openCursor(s.cursorKey, cursorAADMessages, r.URL.Query().Get("cursor"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_filter"})
+		return
+	}
+	f.Cursor = plain
+	page, err := s.dns.Messages(r.Context(), f)
+	if err != nil {
+		writeQueryErr(w, err)
+		return
+	}
+	next, err := sealCursor(s.cursorKey, cursorAADMessages, page.NextCursor)
 	if err != nil {
 		writeQueryErr(w, err)
 		return
 	}
 	body := dnsRangeBody(rg)
-	body["messages"] = rows
-	if len(rows) == f.Limit {
-		body["next_before_id"] = rows[len(rows)-1].ID
-	}
+	body["messages"] = page.Messages
+	body["next_cursor"] = next
 	writeJSON(w, http.StatusOK, body)
 }
 
@@ -201,22 +210,24 @@ func (s *Server) handleDNSFailures(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_filter"})
 		return
 	}
-	var before int64
-	if s := q.Get("before_id"); s != "" {
-		n, err := strconv.ParseInt(s, 10, 64)
-		if err != nil || n < 1 {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_filter"})
-			return
-		}
-		before = n
+	plain, err := openCursor(s.cursorKey, cursorAADFailures, q.Get("cursor"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_filter"})
+		return
 	}
-	rows, err := s.dns.Failures(r.Context(), rg, q.Get("iface"), limit, before)
+	page, err := s.dns.Failures(r.Context(), rg, q.Get("iface"), limit, plain)
+	if err != nil {
+		writeQueryErr(w, err)
+		return
+	}
+	next, err := sealCursor(s.cursorKey, cursorAADFailures, page.NextCursor)
 	if err != nil {
 		writeQueryErr(w, err)
 		return
 	}
 	body := dnsRangeBody(rg)
-	body["failures"] = rows
+	body["failures"] = page.Failures
+	body["next_cursor"] = next
 	writeJSON(w, http.StatusOK, body)
 }
 
@@ -234,7 +245,18 @@ func (s *Server) handleDNSAddrs(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_filter"})
 		return
 	}
-	rows, err := s.dns.Addrs(r.Context(), f)
+	plain, err := openCursor(s.cursorKey, cursorAADAddrs, r.URL.Query().Get("cursor"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_filter"})
+		return
+	}
+	f.Cursor = plain
+	page, err := s.dns.Addrs(r.Context(), f)
+	if err != nil {
+		writeQueryErr(w, err)
+		return
+	}
+	next, err := sealCursor(s.cursorKey, cursorAADAddrs, page.NextCursor)
 	if err != nil {
 		writeQueryErr(w, err)
 		return
@@ -249,10 +271,8 @@ func (s *Server) handleDNSAddrs(w http.ResponseWriter, r *http.Request) {
 		body["qtype"] = "AAAA"
 	}
 	body["section"] = f.Section
-	body["addrs"] = rows
-	if len(rows) == f.Limit {
-		body["next_before_id"] = rows[len(rows)-1].ID
-	}
+	body["addrs"] = page.Addrs
+	body["next_cursor"] = next
 	writeJSON(w, http.StatusOK, body)
 }
 
@@ -350,13 +370,6 @@ func parseDNSMessageFilter(q url.Values, rg dnshist.Range) (dnshist.MessageFilte
 			return f, errBadRange
 		}
 	}
-	if s := q.Get("before_id"); s != "" {
-		n, err := strconv.ParseInt(s, 10, 64)
-		if err != nil || n < 1 {
-			return f, errBadRange
-		}
-		f.BeforeID = n
-	}
 	return f, nil
 }
 
@@ -399,13 +412,6 @@ func parseDNSAddrFilter(q url.Values, rg dnshist.Range) (dnshist.AddrFilter, err
 		default:
 			return f, errBadRange
 		}
-	}
-	if s := q.Get("before_id"); s != "" {
-		n, err := strconv.ParseInt(s, 10, 64)
-		if err != nil || n < 1 {
-			return f, errBadRange
-		}
-		f.BeforeID = n
 	}
 	return f, nil
 }

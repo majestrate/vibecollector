@@ -229,9 +229,10 @@ paths:
         Outcome fields are `not_configured`, `no_data`, `error`, `value`, or `skipped`.
 
         Pagination is a keyset, not an offset.
-        `next_cursor` is `base64.RawURLEncoding` of the ASCII bytes of `{flow_start_ms},{id}`.
-        The example cursor is that encoding of `1794182400000,42`.
-        Pass it back as `cursor`. The server decodes it to two integers and binds them.
+        `next_cursor` is an opaque ChaCha20-Poly1305 token.
+        The daemon keeps one API secret in the collector database and uses it
+        to encrypt the keyset. Pass `next_cursor` back as `cursor`.
+        The server decrypts it and binds the two integers.
         An empty `next_cursor` means there is no next page.
         `limit` defaults to 100 and cannot exceed 500.
 
@@ -305,7 +306,7 @@ paths:
                         dst_asn: skipped
                         src_rep: not_configured
                         dst_rep: skipped
-                    next_cursor: MTc5NDE4MjQwMDAwMCw0Mg
+                    next_cursor: cursor-token
                 before_raw_retention:
                   summary: start is older than raw retention
                   value:
@@ -1267,6 +1268,8 @@ paths:
       description: |
         One page of captured DNS messages in the time range.
         The same lookup on two interfaces is two rows.
+        Pagination is the same keyset cursor as `/flows`.
+        Pass `next_cursor` back as `cursor`. An empty `next_cursor` means there is no next page.
       security: [{ oauth2: [read] }]
       parameters:
         - $ref: "#/components/parameters/Start"
@@ -1322,10 +1325,7 @@ paths:
             type: integer
             default: 100
             maximum: 1000
-        - name: before_id
-          in: query
-          schema:
-            type: integer
+        - $ref: "#/components/parameters/DNSCursor"
       responses:
         "200":
           description: One page of messages.
@@ -1463,9 +1463,16 @@ paths:
           in: query
           schema:
             type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 100
+            maximum: 1000
+        - $ref: "#/components/parameters/DNSCursor"
       responses:
         "200":
-          description: Parse failures.
+          description: One page of parse failures.
           content:
             application/json:
               schema:
@@ -1482,6 +1489,8 @@ paths:
         An IPv4 prefix matches A. An IPv6 prefix matches AAAA.
         A host address without a slash is a /32 or /128.
         Default section is answer.
+        Pagination is the same keyset cursor as `/flows`.
+        Pass `next_cursor` back as `cursor`. An empty `next_cursor` means there is no next page.
       security: [{ oauth2: [read] }]
       parameters:
         - $ref: "#/components/parameters/Start"
@@ -1517,10 +1526,7 @@ paths:
           in: query
           schema:
             type: integer
-        - name: before_id
-          in: query
-          schema:
-            type: integer
+        - $ref: "#/components/parameters/DNSCursor"
       responses:
         "200":
           description: Matching address records.
@@ -2039,12 +2045,20 @@ components:
       required: false
       description: |
         Keyset cursor from `next_cursor`. Not an offset and not a SQL fragment.
-        It is `base64.RawURLEncoding` of the ASCII bytes of `{flow_start_ms},{id}`
-        (no padding). The server decodes that text to two integers and binds them.
-        `MTc5NDE4MjQwMDAwMCw0Mg` is `1794182400000,42`.
+        It is an opaque ChaCha20-Poly1305 token. The server decrypts it with
+        the persisted API secret and binds the two integers.
       schema:
         type: string
-        example: MTc5NDE4MjQwMDAwMCw0Mg
+    DNSCursor:
+      name: cursor
+      in: query
+      required: false
+      description: |
+        Keyset cursor from `next_cursor` on this DNS list.
+        It is an opaque ChaCha20-Poly1305 token. The server decrypts it with
+        the persisted API secret and binds the row key.
+      schema:
+        type: string
     LimitFlows:
       name: limit
       in: query
@@ -2670,7 +2684,7 @@ components:
           type: string
           description: |
             Keyset cursor for the next page, or empty when there is no next page.
-            `base64.RawURLEncoding` of the ASCII bytes of `{flow_start_ms},{id}`.
+            Opaque ChaCha20-Poly1305 token. Pass it back as `cursor`.
     Flow:
       type: object
       additionalProperties: false

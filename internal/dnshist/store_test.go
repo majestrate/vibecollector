@@ -51,15 +51,15 @@ func TestStoreQueryAndCIDR(t *testing.T) {
 		t.Fatal(err)
 	}
 	rg := Range{Start: now.Add(-time.Minute), End: now.Add(time.Minute), TZ: "UTC"}
-	rows, err := q.Messages(ctx, MessageFilter{Range: rg, Name: "example.com", Limit: 10})
+	page, err := q.Messages(ctx, MessageFilter{Range: rg, Name: "example.com", Limit: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 3 {
-		t.Fatalf("messages %d", len(rows))
+	if len(page.Messages) != 3 {
+		t.Fatalf("messages %d", len(page.Messages))
 	}
 	var paired bool
-	for _, row := range rows {
+	for _, row := range page.Messages {
 		if row.QR == "response" && row.QueryMessageID != nil {
 			paired = true
 		}
@@ -71,15 +71,35 @@ func TestStoreQueryAndCIDR(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(addrs) != 1 || addrs[0].Addr != "192.0.2.10" || addrs[0].RType != "A" {
+	if len(addrs.Addrs) != 1 || addrs.Addrs[0].Addr != "192.0.2.10" || addrs.Addrs[0].RType != "A" {
 		t.Fatalf("%+v", addrs)
 	}
 	v6, err := q.Addrs(ctx, AddrFilter{Range: rg, Prefix: netip.MustParsePrefix("2001:db8::/32"), Section: "answer", Limit: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(v6) != 1 || v6[0].Addr != "2001:db8::10" {
+	if len(v6.Addrs) != 1 || v6.Addrs[0].Addr != "2001:db8::10" {
 		t.Fatalf("%+v", v6)
+	}
+	first, err := q.Messages(ctx, MessageFilter{Range: rg, Limit: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Messages) != 2 || first.NextCursor == "" {
+		t.Fatalf("first page %+v", first)
+	}
+	second, err := q.Messages(ctx, MessageFilter{Range: rg, Limit: 2, Cursor: first.NextCursor})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(second.Messages) != 1 || second.NextCursor != "" {
+		t.Fatalf("second page %+v", second)
+	}
+	if second.Messages[0].ID == first.Messages[0].ID || second.Messages[0].ID == first.Messages[1].ID {
+		t.Fatalf("cursor repeated a row: %+v then %+v", first.Messages, second.Messages)
+	}
+	if _, err := q.Messages(ctx, MessageFilter{Range: rg, Limit: 2, Cursor: "nope"}); err == nil {
+		t.Fatal("bad cursor accepted")
 	}
 }
 
@@ -197,8 +217,8 @@ func TestOpenAdoptsLegacySchema(t *testing.T) {
 	if err := db.pool.QueryRow(`SELECT max(version_id) FROM goose_db_version WHERE is_applied = 1`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 1 {
-		t.Fatalf("goose version = %d, want 1", version)
+	if version != 2 {
+		t.Fatalf("goose version = %d, want 2", version)
 	}
 	if _, err := db.BeginSession(context.Background()); err != nil {
 		t.Fatal(err)

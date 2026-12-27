@@ -55,7 +55,7 @@ The views are:
 - a spherical globe
 - captured DNS queries and responses
 
-The map and the globe draw the same geographic aggregate. World geometry ships with the UI. Neither view contacts a tile service. Flows, traffic, top talkers, ASN, and reputation read the database as well. The DNS page uses the same time range and reads the DNS history file. It lists messages, names, clients, parse failures, capture sessions, and A or AAAA records inside a CIDR. Flow filters on the bar are not applied to DNS.
+The map and the globe draw the same geographic aggregate. World geometry ships with the UI. Neither view contacts a tile service. Flows, traffic, top talkers, ASN, and reputation read the database as well. The DNS page uses the same time range and reads the DNS history file. It lists messages, names, clients, parse failures, capture sessions, and A or AAAA records inside a CIDR. Message, address, and failure lists page with the same encrypted `cursor` and `next_cursor` fields as the flow table. Flow filters on the bar are not applied to DNS.
 
 The daemon serves the API behind these views. A production install also serves the built UI from the daemon. During development the UI runs through pnpm and talks to that API.
 
