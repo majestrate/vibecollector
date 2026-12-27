@@ -1,6 +1,6 @@
 # Vibecollector
 
-A MASSIVELY (multiplayer online?) vibecoded Netflow Collector with OAUTH gated REST API and react+vite webui.
+A MASSIVELY (multiplayer online?) vibecoded Netflow Collector and DNS tap with OAUTH gated REST API and react+vite webui.
 
 ## Documentation
 
