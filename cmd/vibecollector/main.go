@@ -22,6 +22,7 @@ import (
 	_ "github.com/majestrate/vibecollector/internal/decode/v9"
 	"github.com/majestrate/vibecollector/internal/dnshist"
 	"github.com/majestrate/vibecollector/internal/enrich"
+	"github.com/majestrate/vibecollector/internal/enrich/geoip"
 	"github.com/majestrate/vibecollector/internal/enrich/iptoasn"
 	"github.com/majestrate/vibecollector/internal/enrich/stub"
 	"github.com/majestrate/vibecollector/internal/flow"
@@ -131,9 +132,9 @@ func run(cfg *config.Config) int {
 		slog.Error("query", "err", err)
 		return 1
 	}
-	// The API and the enrich pipeline share one ASN database. Close it after
-	// HTTP has stopped so a lookup cannot race Close.
-	pipe, asnDB, err := newPipeline(cfg, counters)
+	// The API and the enrich pipeline share one ASN database. Close the ASN
+	// and GeoIP databases after HTTP has stopped so a lookup cannot race Close.
+	pipe, asnDB, geoDB, err := newPipeline(cfg, counters)
 	if err != nil {
 		slog.Error("enrich", "err", err)
 		return 1
@@ -145,9 +146,7 @@ func run(cfg *config.Config) int {
 	httpSrv, err := api.NewServer(cfg.HTTP, cfg.OAuth2, query, db, counters, ui.Files, asnDir)
 	if err != nil {
 		slog.Error("http", "err", err)
-		if asnDB != nil {
-			_ = asnDB.Close()
-		}
+		closeEnrich(asnDB, geoDB)
 		return 1
 	}
 	var dnsDB *dnshist.DB
@@ -155,18 +154,14 @@ func run(cfg *config.Config) int {
 		dnsDB, err = dnshist.Open(cfg.DNS)
 		if err != nil {
 			slog.Error("dns database", "err", err)
-			if asnDB != nil {
-				_ = asnDB.Close()
-			}
+			closeEnrich(asnDB, geoDB)
 			return 1
 		}
 		dnsQuery, err := dnshist.NewQuery(dnsDB)
 		if err != nil {
 			slog.Error("dns query", "err", err)
 			_ = dnsDB.Close()
-			if asnDB != nil {
-				_ = asnDB.Close()
-			}
+			closeEnrich(asnDB, geoDB)
 			return 1
 		}
 		httpSrv.SetDNS(dnsQuery)
@@ -177,9 +172,7 @@ func run(cfg *config.Config) int {
 			if err != nil {
 				slog.Error("dns vacuum", "when", "startup", "err", err)
 				_ = dnsDB.Close()
-				if asnDB != nil {
-					_ = asnDB.Close()
-				}
+				closeEnrich(asnDB, geoDB)
 				return 1
 			}
 		}
@@ -190,9 +183,7 @@ func run(cfg *config.Config) int {
 		if err != nil {
 			slog.Error("dns vacuum", "err", err)
 			_ = dnsDB.Close()
-			if asnDB != nil {
-				_ = asnDB.Close()
-			}
+			closeEnrich(asnDB, geoDB)
 			return 1
 		}
 	}
@@ -356,11 +347,9 @@ func run(cfg *config.Config) int {
 	case <-time.After(5 * time.Second):
 		slog.Error("http shutdown timed out")
 	}
-	if asnDB != nil {
-		if err := asnDB.Close(); err != nil {
-			slog.Error("asn database", "err", err)
-			exit = 1
-		}
+	if err := closeEnrichErr(asnDB, geoDB); err != nil {
+		slog.Error("enrich database", "err", err)
+		exit = 1
 	}
 	dnsCancel()
 	dnsWG.Wait()
@@ -373,53 +362,179 @@ func run(cfg *config.Config) int {
 	return exit
 }
 
-// newPipeline builds GeoIP and reputation stubs, the ASN provider, and their caches.
-// ASN opens cfg.Enrich.ASNDatabase when that path is set. An empty path opens
-// the XDG cache file from iptoasn.DatabaseFile. A missing file stays the stub.
-// A file that exists and is not a readable MMDB returns that error and does
-// not start the pipeline. The closer is the open ASN database, or nil when
-// ASN is the stub. The HTTP server uses that same database. Close it after
-// the pipeline workers have returned and HTTP has stopped.
-// Each log line says whether addresses stay on this host.
-func newPipeline(cfg *config.Config, counters *obs.Counters) (*enrich.Pipeline, io.Closer, error) {
+// newPipeline builds the GeoIP and ASN providers, the reputation stub, and their caches.
+// GeoIP opens cfg.Enrich.GeoIPDatabaseIPv4 and GeoIPDatabaseIPv6 when those
+// paths are set. An empty path opens the matching XDG cache file from
+// geoip.DatabaseFiles. A missing file leaves that family closed. Both missing
+// stays the stub. ASN opens cfg.Enrich.ASNDatabase when that path is set. An
+// empty path opens the XDG cache file from iptoasn.DatabaseFile. A missing
+// file stays the stub. A file that exists and is not a readable MMDB returns
+// that error and does not start the pipeline. The first closer is the open
+// ASN database, or nil when ASN is the stub. The HTTP server uses that same
+// database. The second closer is the open GeoIP database, or nil when GeoIP
+// is the stub. Close both after the pipeline workers have returned and HTTP
+// has stopped. Each log line says whether addresses stay on this host.
+func newPipeline(cfg *config.Config, counters *obs.Counters) (*enrich.Pipeline, io.Closer, io.Closer, error) {
 	caches := map[enrich.ProviderName]*enrich.Cache{}
 	var providers []enrich.Provider
-	var asnDB io.Closer
+	var asnDB, geoDB io.Closer
 	for _, name := range []enrich.ProviderName{enrich.ProviderGeoIP, enrich.ProviderASN, enrich.ProviderReputation} {
 		var p enrich.Provider
 		var err error
-		if name == enrich.ProviderASN {
+		switch name {
+		case enrich.ProviderGeoIP:
+			p, geoDB, err = geoipProvider(cfg.Enrich.GeoIPDatabaseIPv4, cfg.Enrich.GeoIPDatabaseIPv6)
+		case enrich.ProviderASN:
 			p, asnDB, err = asnProvider(cfg.Enrich.ASNDatabase)
-		} else {
+		default:
 			p, err = stub.New(name)
 			if err == nil {
 				slog.Info(string(name) + " provider: not configured, no outbound lookups")
 			}
 		}
 		if err != nil {
-			if asnDB != nil {
-				_ = asnDB.Close()
-			}
-			return nil, nil, err
+			closeEnrich(asnDB, geoDB)
+			return nil, nil, nil, err
 		}
 		providers = append(providers, p)
 		c, err := enrich.NewCache(cfg.Enrich.CacheEntries)
 		if err != nil {
-			if asnDB != nil {
-				_ = asnDB.Close()
-			}
-			return nil, nil, err
+			closeEnrich(asnDB, geoDB)
+			return nil, nil, nil, err
 		}
 		caches[name] = c
 	}
 	pipe, err := enrich.NewPipeline(providers, caches, cfg.Enrich, counters)
 	if err != nil {
-		if asnDB != nil {
-			_ = asnDB.Close()
+		closeEnrich(asnDB, geoDB)
+		return nil, nil, nil, err
+	}
+	return pipe, asnDB, geoDB, nil
+}
+
+// geoipProvider selects the city database paths and opens them.
+// ipv4 and ipv6 are enrich.geoip_database_ipv4 and enrich.geoip_database_ipv6.
+// An empty path uses the XDG cache file, $XDG_CACHE_HOME/vibecollector or
+// $HOME/.cache/vibecollector. When that location cannot be chosen and both
+// paths are empty, geoipProvider returns the stub. The closer is non-nil
+// only for an open database.
+func geoipProvider(ipv4, ipv6 string) (enrich.Provider, io.Closer, error) {
+	v4, v6 := ipv4, ipv6
+	if v4 == "" || v6 == "" {
+		def4, def6, err := geoip.DatabaseFiles()
+		if err != nil {
+			if v4 == "" && v6 == "" {
+				p, serr := stub.New(enrich.ProviderGeoIP)
+				if serr != nil {
+					return nil, nil, serr
+				}
+				slog.Warn("geoip provider: not configured, " + err.Error())
+				return p, nil, nil
+			}
+		} else {
+			if v4 == "" {
+				v4 = def4
+			}
+			if v6 == "" {
+				v6 = def6
+			}
 		}
+	}
+	return openGeoIP(v4, v6)
+}
+
+// openGeoIP returns the local GeoLite2 City databases when a path names a
+// readable city MMDB. A missing file leaves that family closed. Both missing
+// returns the GeoIP stub. Any other open error is returned. The closer is
+// non-nil only for an open database.
+func openGeoIP(ipv4, ipv6 string) (enrich.Provider, io.Closer, error) {
+	open4, err := cityPresent(ipv4)
+	if err != nil {
 		return nil, nil, err
 	}
-	return pipe, asnDB, nil
+	open6, err := cityPresent(ipv6)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !open4 && !open6 {
+		p, serr := stub.New(enrich.ProviderGeoIP)
+		if serr != nil {
+			return nil, nil, serr
+		}
+		switch {
+		case ipv4 == "" && ipv6 == "":
+			slog.Info("geoip provider: not configured, no outbound lookups")
+		default:
+			slog.Warn("geoip provider: not configured, " + absentCity(ipv4, ipv6))
+		}
+		return p, nil, nil
+	}
+	path4, path6 := "", ""
+	if open4 {
+		path4 = ipv4
+	}
+	if open6 {
+		path6 = ipv6
+	}
+	db, err := geoip.Open(path4, path6)
+	if err != nil {
+		return nil, nil, err
+	}
+	slog.Info("geoip provider enabled: local GeoLite2 City databases " + cityPaths(path4, path6))
+	return db, db, nil
+}
+
+func cityPresent(path string) (bool, error) {
+	if path == "" {
+		return false, nil
+	}
+	_, err := os.Stat(path)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return false, err
+}
+
+func absentCity(ipv4, ipv6 string) string {
+	switch {
+	case ipv4 != "" && ipv6 != "":
+		return ipv4 + " and " + ipv6 + " are absent"
+	case ipv4 != "":
+		return ipv4 + " is absent"
+	default:
+		return ipv6 + " is absent"
+	}
+}
+
+func cityPaths(ipv4, ipv6 string) string {
+	switch {
+	case ipv4 != "" && ipv6 != "":
+		return ipv4 + " " + ipv6
+	case ipv4 != "":
+		return ipv4
+	default:
+		return ipv6
+	}
+}
+
+func closeEnrich(asnDB, geoDB io.Closer) {
+	_ = closeEnrichErr(asnDB, geoDB)
+}
+
+func closeEnrichErr(asnDB, geoDB io.Closer) error {
+	var err error
+	if geoDB != nil {
+		err = geoDB.Close()
+	}
+	if asnDB != nil {
+		if cerr := asnDB.Close(); err == nil {
+			err = cerr
+		}
+	}
+	return err
 }
 
 // asnProvider selects the ASN database path and opens it.

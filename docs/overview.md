@@ -34,7 +34,7 @@ VibeCollector can attach three kinds of context to an address:
 - **ASN** — the autonomous system number and name for the address
 - **Network reputation** — whether a provider considers the address abusive, scanned, or otherwise notable, plus the category it reports
 
-Those lookups share one enrichment interface. GeoIP and reputation ship as stubs that add no annotation and make no outbound request. ASN reads a local IPtoASN database when that file is present. A missing file leaves ASN unconfigured. A provider that has no answer, or that fails, leaves the flow in the database and records that outcome.
+Those lookups share one enrichment interface. Reputation ships as a stub that adds no annotation and makes no outbound request. GeoIP reads the local GeoLite2 City IPv4 and IPv6 databases when those files are present. A missing city file leaves that address family without a location. Both files missing leaves GeoIP unconfigured. ASN reads a local IPtoASN database when that file is present. A missing file leaves ASN unconfigured. A provider that has no answer, or that fails, leaves the flow in the database and records that outcome.
 
 Addresses that are not globally routable — private, loopback, link-local, multicast, and Yggdrasil `200::/7` — are classified on the collector. They are not sent to providers. The flow table shows that classification next to the address. Yggdrasil is scope `yggdrasil`. The flow table also labels an address inside `200::/7` as `yggdrasil` when the stored scope is still `global`. The global-unicast prefix `2000::/3` stays global.
 
@@ -71,4 +71,4 @@ The flow table looks up each flow through that API. The protocol column shows th
 
 Flow records describe who communicated with whom. They stay in the local SQLite file. VibeCollector does not phone home.
 
-GeoIP and reputation stay on this host because those providers are stubs. ASN lookup reads the local IPtoASN file and does not send addresses to a lookup service. The packaged service downloads that file before the collector starts.
+GeoIP and ASN lookup read local databases and do not send addresses to a lookup service. Reputation stays on this host because that provider is a stub. The packaged service downloads the IPtoASN database and the GeoLite2 City IPv4 and IPv6 databases before the collector starts.

@@ -19,7 +19,8 @@ func Default() (*Config, error) {
 // Duration fields implement encoding.TextMarshaler, so each one is a quoted
 // string: a whole number of hours, otherwise minutes, otherwise seconds,
 // otherwise time.Duration.String. An integer nanosecond count is not emitted.
-// Empty public_host and token are included. enrich.asn_database is included.
+// Empty public_host and token are included. enrich.asn_database,
+// enrich.geoip_database_ipv4, and enrich.geoip_database_ipv6 are included.
 // Reserved enrich tables are omitted, so Load does not record them on
 // ReservedSeen. The result ends with a newline.
 // A nil c returns an empty string and a nil error.
@@ -114,12 +115,14 @@ type tomlDB struct {
 }
 
 type tomlEnrich struct {
-	GeoIPTTL      durationText `toml:"geoip_ttl"`
-	ASNTTL        durationText `toml:"asn_ttl"`
-	ReputationTTL durationText `toml:"reputation_ttl"`
-	LookupTimeout durationText `toml:"lookup_timeout"`
-	CacheEntries  int          `toml:"cache_entries_per_provider"`
-	ASNDatabase   string       `toml:"asn_database"`
+	GeoIPTTL          durationText `toml:"geoip_ttl"`
+	ASNTTL            durationText `toml:"asn_ttl"`
+	ReputationTTL     durationText `toml:"reputation_ttl"`
+	LookupTimeout     durationText `toml:"lookup_timeout"`
+	CacheEntries      int          `toml:"cache_entries_per_provider"`
+	ASNDatabase       string       `toml:"asn_database"`
+	GeoIPDatabaseIPv4 string       `toml:"geoip_database_ipv4"`
+	GeoIPDatabaseIPv6 string       `toml:"geoip_database_ipv6"`
 }
 
 type tomlLog struct {
@@ -168,12 +171,14 @@ func documentValue(c *Config) tomlDoc {
 			Retention: durationText(c.DNS.Retention),
 		},
 		Enrich: tomlEnrich{
-			GeoIPTTL:      durationText(c.Enrich.GeoIPTTL),
-			ASNTTL:        durationText(c.Enrich.ASNTTL),
-			ReputationTTL: durationText(c.Enrich.ReputationTTL),
-			LookupTimeout: durationText(c.Enrich.LookupTimeout),
-			CacheEntries:  c.Enrich.CacheEntries,
-			ASNDatabase:   c.Enrich.ASNDatabase,
+			GeoIPTTL:          durationText(c.Enrich.GeoIPTTL),
+			ASNTTL:            durationText(c.Enrich.ASNTTL),
+			ReputationTTL:     durationText(c.Enrich.ReputationTTL),
+			LookupTimeout:     durationText(c.Enrich.LookupTimeout),
+			CacheEntries:      c.Enrich.CacheEntries,
+			ASNDatabase:       c.Enrich.ASNDatabase,
+			GeoIPDatabaseIPv4: c.Enrich.GeoIPDatabaseIPv4,
+			GeoIPDatabaseIPv6: c.Enrich.GeoIPDatabaseIPv6,
 		},
 		Log: tomlLog{Level: c.Log.Level},
 	}

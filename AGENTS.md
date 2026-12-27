@@ -24,7 +24,7 @@ All enrichment uses one common interface. The three providers behind that interf
 - ASN
 - Network reputation
 
-GeoIP and network reputation ship as stubs that implement the interface and return a typed "not configured" result. A stub does no network I/O and reads no vendor credential. The ASN provider reads a local IPtoASN MMDB and does no network I/O on lookup. When `enrich.asn_database` is empty, that file is `$XDG_CACHE_HOME/vibecollector/iptoasn-asn.mmdb`, or `$HOME/.cache/vibecollector/iptoasn-asn.mmdb` when `XDG_CACHE_HOME` is unset, empty, or relative. `vibecollector-ext-resource-fetch` downloads the file into that cache. A missing file leaves ASN not configured. The maintainer writes any further provider clients against the same interface.
+Network reputation ships as a stub that implements the interface and returns a typed "not configured" result. A stub does no network I/O and reads no vendor credential. The GeoIP provider reads the local GeoLite2 City MMDBs `geolite2-city-ipv4.mmdb` and `geolite2-city-ipv6.mmdb` and does no network I/O on lookup. The ASN provider reads a local IPtoASN MMDB and does no network I/O on lookup. When `enrich.geoip_database_ipv4`, `enrich.geoip_database_ipv6`, or `enrich.asn_database` is empty, that file is under `$XDG_CACHE_HOME/vibecollector/`, or `$HOME/.cache/vibecollector/` when `XDG_CACHE_HOME` is unset, empty, or relative. `vibecollector-ext-resource-fetch` downloads those files into that cache. A missing GeoIP file leaves that address family without a city record. Both GeoIP files missing leaves GeoIP not configured. A missing ASN file leaves ASN not configured. The maintainer writes any further provider clients against the same interface.
 
 Store the flow when a provider returns no data or an error, and record that provider's outcome on the flow. Classify private, loopback, link-local, multicast, and other non-global addresses locally, and skip provider lookups for them.
 
@@ -72,4 +72,4 @@ The public API of every component carries human-readable documentation on the ex
 - Keep `docs/` aligned with the behavior that is actually shipped.
 - Ship schema changes as SQLite migrations.
 - Keep the enrichment interface stable. Add further external data sources as new stubs on that interface until the maintainer supplies the client.
-- Leave the GeoIP and reputation clients as stubs. The ASN client reads the local IPtoASN database. The maintainer fills in any further provider.
+- Leave the reputation client as a stub. The GeoIP client reads the local GeoLite2 City IPv4 and IPv6 databases. The ASN client reads the local IPtoASN database. The maintainer fills in any further provider.

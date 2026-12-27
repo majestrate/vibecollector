@@ -162,16 +162,22 @@ type DB struct {
 // $HOME/.cache/vibecollector/iptoasn-asn.mmdb when XDG_CACHE_HOME is unset,
 // empty, or relative. Load stores the path and does not open the file or
 // read the environment. A missing file leaves the ASN provider unconfigured.
+// GeoIPDatabaseIPv4 and GeoIPDatabaseIPv6 are the local GeoLite2 City MMDB
+// paths. An empty value leaves that family to the same cache directory:
+// geolite2-city-ipv4.mmdb and geolite2-city-ipv6.mmdb. A missing file leaves
+// that family unconfigured. Both missing leaves GeoIP unconfigured.
 type Enrich struct {
-	GeoIPTTL      time.Duration `toml:"geoip_ttl"`
-	ASNTTL        time.Duration `toml:"asn_ttl"`
-	ReputationTTL time.Duration `toml:"reputation_ttl"`
-	LookupTimeout time.Duration `toml:"lookup_timeout"`
-	CacheEntries  int           `toml:"cache_entries_per_provider"`
-	ASNDatabase   string        `toml:"asn_database"`
-	GeoIP         ReservedTable `toml:"geoip"`
-	ASN           ReservedTable `toml:"asn"`
-	Reputation    ReservedTable `toml:"reputation"`
+	GeoIPTTL          time.Duration `toml:"geoip_ttl"`
+	ASNTTL            time.Duration `toml:"asn_ttl"`
+	ReputationTTL     time.Duration `toml:"reputation_ttl"`
+	LookupTimeout     time.Duration `toml:"lookup_timeout"`
+	CacheEntries      int           `toml:"cache_entries_per_provider"`
+	ASNDatabase       string        `toml:"asn_database"`
+	GeoIPDatabaseIPv4 string        `toml:"geoip_database_ipv4"`
+	GeoIPDatabaseIPv6 string        `toml:"geoip_database_ipv6"`
+	GeoIP             ReservedTable `toml:"geoip"`
+	ASN               ReservedTable `toml:"asn"`
+	Reputation        ReservedTable `toml:"reputation"`
 }
 
 // Log is the slog level name: debug, info, warn, or error.
@@ -221,7 +227,8 @@ func (t *ReservedTable) UnmarshalTOML([]byte) error { return nil }
 // refresh_ttl defaults to 24h. refresh_ttl must be longer than token_ttl.
 // ui_client_id and client_secret are unknown keys.
 // http.api_prefix defaults to /api/v1 when omitted or empty.
-// enrich.asn_database defaults to empty, which means the XDG cache path.
+// enrich.asn_database, enrich.geoip_database_ipv4, and
+// enrich.geoip_database_ipv6 default to empty, which means the XDG cache path.
 // A set value is a filesystem path. Load does not open it and does not read
 // XDG_CACHE_HOME or HOME. A path containing NUL, CR, or LF is ErrBadConfig.
 // It returns ErrBadConfig when a duration is invalid, including a
@@ -830,6 +837,12 @@ func validate(c *Config) error {
 	}
 	if strings.ContainsAny(c.Enrich.ASNDatabase, "\x00\r\n") {
 		return fmt.Errorf("%w: enrich.asn_database", ErrBadConfig)
+	}
+	if strings.ContainsAny(c.Enrich.GeoIPDatabaseIPv4, "\x00\r\n") {
+		return fmt.Errorf("%w: enrich.geoip_database_ipv4", ErrBadConfig)
+	}
+	if strings.ContainsAny(c.Enrich.GeoIPDatabaseIPv6, "\x00\r\n") {
+		return fmt.Errorf("%w: enrich.geoip_database_ipv6", ErrBadConfig)
 	}
 	if strings.ContainsAny(c.DNS.Database, "\x00\r\n") {
 		return fmt.Errorf("%w: dns.database", ErrBadConfig)

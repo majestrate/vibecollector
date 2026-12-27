@@ -17,7 +17,7 @@ This document is the implementation plan. It does not describe code that already
 
 VibeCollector is a single-host NetFlow collector. One Go process binds a UDP socket, decodes NetFlow v5, NetFlow v9 (RFC 3954), and IPFIX (RFC 7011), normalizes each export into a canonical flow, optionally enriches the endpoints, and writes SQLite. The same process serves a JSON API and, in production, the built React UI. Development runs the UI with pnpm and proxies the API. There is no relay, no second database, and no tile server.
 
-The design target is **2,000 flows/s sustained** and a **30-second burst of 10,000 flows/s** on one machine. While the writer drains at 2,000 flows/s, that burst leaves **240,000** decoded flows queued. The flow queue (200,000) plus the writer queue (80,000) hold that excess. The datagram queue does not. Raw flows are kept for **6 hours** (about 26 GiB at the sustained rate). One-minute and five-minute rollups are kept for **30 days** (about 8 GiB) and are what the charts, the map, and the globe read when the active filters are columns of those rollups. The socket read loop never calls enrichment or SQLite. GeoIP and reputation ship as stubs that return a typed "not configured" result and do no network I/O. The ASN provider reads a local IPtoASN MMDB when that file is present. Lookup does no network I/O.
+The design target is **2,000 flows/s sustained** and a **30-second burst of 10,000 flows/s** on one machine. While the writer drains at 2,000 flows/s, that burst leaves **240,000** decoded flows queued. The flow queue (200,000) plus the writer queue (80,000) hold that excess. The datagram queue does not. Raw flows are kept for **6 hours** (about 26 GiB at the sustained rate). One-minute and five-minute rollups are kept for **30 days** (about 8 GiB) and are what the charts, the map, and the globe read when the active filters are columns of those rollups. The socket read loop never calls enrichment or SQLite. Reputation ships as a stub that returns a typed "not configured" result and does no network I/O. The GeoIP provider reads the local GeoLite2 City IPv4 and IPv6 MMDBs when those files are present. The ASN provider reads a local IPtoASN MMDB when that file is present. Lookup does no network I/O.
 
 ---
 
@@ -31,7 +31,7 @@ Routers already reduce packets to flows. VibeCollector stores those summaries so
 - After a restart, template tables start empty. Decoding resumes when the exporter sends templates again. Data that arrives with no template is counted and discarded once a small hold buffer fills.
 - The HTTP service is bound to localhost unless the operator means to expose it. A reverse proxy is the intended access control in front of a non-local bind.
 - The UI shares one time range and one filter set. A calendar day is midnight to midnight in a selected timezone, default UTC.
-- The map and the globe draw the same rolled-up countries and paths, not one mark per flow. With the GeoIP stub they still render, with empty traffic layers.
+- The map and the globe draw the same rolled-up countries and paths, not one mark per flow. With GeoIP unconfigured they still render, with empty traffic layers.
 
 Sentences in `docs/usage.md` that this plan changes, in the pull request that makes the behavior real:
 
@@ -59,7 +59,7 @@ What is painful if left unspecified, and what this plan pins down: header layout
 - Alerting, paging, thresholds, or email.
 - Multi-node clustering, remote storage, Kafka, or a second collector process.
 - Multiplying sampled packet or byte counters into the stored totals. An estimated total may be labeled and computed at read time only.
-- Real GeoIP, ASN, or reputation vendor clients, SDKs, license files, or credentials. Stubs only. The maintainer writes clients later against the same interface.
+- Real reputation vendor clients, SDKs, license files, or credentials. Reputation stays a stub. GeoIP and ASN read local MMDB files. The maintainer writes any further client later against the same interface.
 - Tile servers, map CDNs, geocoding APIs, and a day/night earth terminator or shader.
 - Multi-user accounts, SSO, OAuth, or per-user audit. One optional shared bearer token, injected by a reverse proxy. No browser token entry point.
 - TLS inside the daemon. Termination belongs on the reverse proxy `docs/usage.md` already points at.
@@ -131,7 +131,7 @@ flowchart LR
     DQ2[exporter delta queue]
     ENR[enrich workers]
     CACHE[enrichment cache]
-    PROV[GeoIP ASN reputation stubs]
+    PROV[GeoIP ASN local MMDB, reputation stub]
     WQ[writer queue]
     WR[single SQLite writer]
     DB[(SQLite WAL)]
@@ -306,10 +306,13 @@ type Enrich struct {
 	ASNTTL        time.Duration `toml:"asn_ttl"`
 	ReputationTTL time.Duration `toml:"reputation_ttl"`
 	LookupTimeout time.Duration `toml:"lookup_timeout"`
-	CacheEntries  int           `toml:"cache_entries_per_provider"`
-	GeoIP         ReservedTable `toml:"geoip"`
-	ASN           ReservedTable `toml:"asn"`
-	Reputation    ReservedTable `toml:"reputation"`
+	CacheEntries      int           `toml:"cache_entries_per_provider"`
+	ASNDatabase       string        `toml:"asn_database"`
+	GeoIPDatabaseIPv4 string        `toml:"geoip_database_ipv4"`
+	GeoIPDatabaseIPv6 string        `toml:"geoip_database_ipv6"`
+	GeoIP             ReservedTable `toml:"geoip"`
+	ASN               ReservedTable `toml:"asn"`
+	Reputation        ReservedTable `toml:"reputation"`
 }
 
 // Log is the slog level name: debug, info, warn, or error.
@@ -1680,7 +1683,15 @@ writer, err := store.NewWriter(db, cfg.DB, counters)
 caches := map[enrich.ProviderName]*enrich.Cache{}
 var providers []enrich.Provider
 for _, name := range []enrich.ProviderName{enrich.ProviderGeoIP, enrich.ProviderASN, enrich.ProviderReputation} {
-    p, err := stub.New(name)
+    var p enrich.Provider
+    switch name {
+    case enrich.ProviderGeoIP:
+        p = geoipProvider(...)
+    case enrich.ProviderASN:
+        p = asnProvider(...)
+    default:
+        p, err = stub.New(name)
+    }
     providers = append(providers, p)
     c, err := enrich.NewCache(cfg.Enrich.CacheEntries)
     caches[name] = c
@@ -1690,7 +1701,7 @@ query, err := store.NewQuery(db)
 srv, err := api.NewServer(cfg.HTTP, query, counters, uiFS)
 ```
 
-The datagram channel is `chan ingest.Datagram`. `main` creates `chan flow.Flow` with capacity `cfg.UDP.FlowQueue`. Decode workers send on that channel. They do not call `Submit`. `writer` is the `flow.Sink` passed only to `Pipeline.Run`. GeoIP and reputation stubs are constructed in this file. The ASN database is `internal/enrich/iptoasn`, also constructed here when the cache file exists.
+The datagram channel is `chan ingest.Datagram`. `main` creates `chan flow.Flow` with capacity `cfg.UDP.FlowQueue`. Decode workers send on that channel. They do not call `Submit`. `writer` is the `flow.Sink` passed only to `Pipeline.Run`. The reputation stub is constructed in this file. The GeoIP databases are `internal/enrich/geoip`, constructed here when a city file exists. The ASN database is `internal/enrich/iptoasn`, also constructed here when the cache file exists.
 
 ## Proposed Design, continued
 
@@ -1739,6 +1750,8 @@ reputation_ttl = "1h"
 lookup_timeout = "500ms"
 cache_entries_per_provider = 100000
 asn_database = ""                # empty: $XDG_CACHE_HOME/vibecollector/iptoasn-asn.mmdb, else $HOME/.cache/vibecollector/iptoasn-asn.mmdb
+geoip_database_ipv4 = ""         # empty: that cache directory plus geolite2-city-ipv4.mmdb
+geoip_database_ipv6 = ""         # empty: that cache directory plus geolite2-city-ipv6.mmdb
 
 [enrich.geoip]                   # known, ignored
 [enrich.asn]                     # known, ignored
@@ -2313,7 +2326,7 @@ func (s Stub) Lookup(context.Context, netip.Addr) Result {
 }
 ```
 
-`internal/enrich/stub` imports `context`, `net/netip`, and the provider package. A test loads the package with `golang.org/x/tools/go/packages` and rejects an import whose path is exactly `net`, exactly `net/http`, or exactly `os`, or whose path has prefix `crypto/`. The check compares full paths. A prefix ban on `net` would reject `net/netip`, which the stub needs for `netip.Addr`. The same test rejects an import of `internal/enrich/stub` from `internal/enrich` (the pipeline package). The stub reads no credential and opens no socket. Replacing a stub with a real client means a new type that implements `Provider`, constructed from `main`, passed in the same `[]Provider` slice. `pipeline.go` does not change and does not import the stub package. The reserved enrich tables are not enable flags. The ASN client is `internal/enrich/iptoasn`. `main` opens `enrich.asn_database` when that path is set. An empty path opens `$XDG_CACHE_HOME/vibecollector/iptoasn-asn.mmdb`, or `$HOME/.cache/vibecollector/iptoasn-asn.mmdb` when `XDG_CACHE_HOME` is unset, empty, or relative. A missing file keeps the ASN stub. GeoIP and reputation stay stubs. `vibecollector-ext-resource-fetch` downloads the MMDB into that cache directory. The systemd unit runs it as `ExecStartPre` before the collector. A failed download does not stop the collector.
+`internal/enrich/stub` imports `context`, `net/netip`, and the provider package. A test loads the package with `golang.org/x/tools/go/packages` and rejects an import whose path is exactly `net`, exactly `net/http`, or exactly `os`, or whose path has prefix `crypto/`. The check compares full paths. A prefix ban on `net` would reject `net/netip`, which the stub needs for `netip.Addr`. The same test rejects an import of `internal/enrich/stub` from `internal/enrich` (the pipeline package). The stub reads no credential and opens no socket. Replacing a stub with a real client means a new type that implements `Provider`, constructed from `main`, passed in the same `[]Provider` slice. `pipeline.go` does not change and does not import the stub package. The reserved enrich tables are not enable flags. The GeoIP client is `internal/enrich/geoip`. `main` opens `enrich.geoip_database_ipv4` and `enrich.geoip_database_ipv6` when those paths are set. An empty path opens `geolite2-city-ipv4.mmdb` or `geolite2-city-ipv6.mmdb` in `$XDG_CACHE_HOME/vibecollector`, or `$HOME/.cache/vibecollector` when `XDG_CACHE_HOME` is unset, empty, or relative. A missing file leaves that address family closed. Both files missing keeps the GeoIP stub. IPv4 lookups use the IPv4 file and IPv6 lookups use the IPv6 file. The city record fields are `country_code`, `state1`, `city`, `latitude`, and `longitude`. The ASN client is `internal/enrich/iptoasn`. `main` opens `enrich.asn_database` when that path is set. An empty path opens `$XDG_CACHE_HOME/vibecollector/iptoasn-asn.mmdb`, or `$HOME/.cache/vibecollector/iptoasn-asn.mmdb` when `XDG_CACHE_HOME` is unset, empty, or relative. A missing file keeps the ASN stub. Reputation stays a stub. `vibecollector-ext-resource-fetch` uses `internal/enrich/fetch.Fetcher` to download the IPtoASN MMDB and both city MMDBs into that cache directory. The systemd unit runs it as `ExecStartPre` before the collector. A failed download does not stop the collector.
 
 `Open` builds an in-memory map from ASN to the prefixes in the file. `GET {prefix}/asn?ip=` reads one address and returns the number, organization, and stored prefix. `GET {prefix}/asn?number=` lists those prefixes, not every host address inside them. `POST {prefix}/asn-backfill` writes missing ASN outcomes onto stored flows. `start` and `end` limit that write; omitting both covers every stored flow. It does not change a row whose outcome is `value` or `skipped`, it stores a non-global address as `skipped`, and it does not rebuild `asn_1m`. The flow payload includes `src_asn_number` and `src_asn_name` when the stored outcome is `value`. The flow table calls the address lookup for `not_configured`, `no_data`, and `error` on a global address. A missing file makes those routes return `not_configured` and write nothing. The same open database serves enrichment and these routes. Close it after HTTP has stopped.
 
@@ -2362,7 +2375,7 @@ The cache value is `{result Result, expiresAt time.Time}`. One LRU per provider,
 | same three kinds for ASN | 24 h | `asn_ttl` |
 | same three kinds for reputation | 1 h | `reputation_ttl` |
 
-`golang.org/x/sync/singleflight` `Group.Do` wraps the whole lookup, and the expiry check is inside `Do`. An expired entry is a miss. Two waiters on a cold or expired key cause one `Lookup`. The test that inserts a value, moves `expiresAt` into the past, and looks up again must call the fake provider a second time while the LRU still has room. A separate assertion inserts the 100,001st key and checks eviction. Process start clears the cache because it is in memory only. At startup, each stub logs `geoip provider: not configured, no outbound lookups`. A missing ASN file logs `asn provider: not configured, <path> is absent`. An open ASN file logs `asn provider enabled: local IPtoASN database <path>`. That lookup stays on this host.
+`golang.org/x/sync/singleflight` `Group.Do` wraps the whole lookup, and the expiry check is inside `Do`. An expired entry is a miss. Two waiters on a cold or expired key cause one `Lookup`. The test that inserts a value, moves `expiresAt` into the past, and looks up again must call the fake provider a second time while the LRU still has room. A separate assertion inserts the 100,001st key and checks eviction. Process start clears the cache because it is in memory only. At startup, the reputation stub logs `reputation provider: not configured, no outbound lookups`. Missing GeoIP files log `geoip provider: not configured, <paths> are absent`. Open city files log `geoip provider enabled: local GeoLite2 City databases` and the paths. A missing ASN file logs `asn provider: not configured, <path> is absent`. An open ASN file logs `asn provider enabled: local IPtoASN database <path>`. Those lookups stay on this host.
 
 Why these TTLs: a country or origin ASN changes on a database cadence, not per minute. A day bounds how long a replaced database can stay stale without a restart. A reputation flag that sticks for a day is worse than a stale country, so reputation expires in an hour.
 
@@ -2536,7 +2549,7 @@ Non-global endpoints never become places. Classification happens first.
 }
 ```
 
-Integers that can exceed 2^53 are JSON strings. `kind` is `country`, `city`, or `coord`. `city` includes `city`, `region` when present, and lat/lon. `country` omits lat/lon. The stub GeoIP provider yields `"countries": []`, `"paths": []`, and both views still draw the land geometry in a neutral fill.
+Integers that can exceed 2^53 are JSON strings. `kind` is `country`, `city`, or `coord`. `city` includes `city`, `region` when present, and lat/lon. `country` omits lat/lon. An unconfigured GeoIP provider yields `"countries": []`, `"paths": []`, and both views still draw the land geometry in a neutral fill.
 
 ### Query cache
 

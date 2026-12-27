@@ -32,6 +32,9 @@ func TestDocumentRoundTrip(t *testing.T) {
 	if !strings.Contains(doc, "asn_database = ''") {
 		t.Fatal(doc)
 	}
+	if !strings.Contains(doc, "geoip_database_ipv4 = ''") || !strings.Contains(doc, "geoip_database_ipv6 = ''") {
+		t.Fatal(doc)
+	}
 	if !strings.Contains(doc, "database = ''") || !strings.Contains(doc, "retention = '168h'") {
 		t.Fatal(doc)
 	}

@@ -83,12 +83,6 @@ func TestFetch(t *testing.T) {
 	if _, err := Fetch(context.Background(), "  ", Source{}); err == nil {
 		t.Fatal("blank dir")
 	}
-	if _, err := parseSum(nil); err == nil {
-		t.Fatal("empty sum")
-	}
-	if _, err := parseSum([]byte("zz")); err == nil {
-		t.Fatal("short sum")
-	}
 	fallbackDir := t.TempDir()
 	fallback, err := Fetch(context.Background(), fallbackDir, Source{
 		DatabaseURL: srv.URL + "/db",

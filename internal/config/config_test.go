@@ -333,7 +333,9 @@ func TestDefaults(t *testing.T) {
 		cfg.Enrich.ReputationTTL != time.Hour ||
 		cfg.Enrich.LookupTimeout != 500*time.Millisecond ||
 		cfg.Enrich.CacheEntries != 100000 ||
-		cfg.Enrich.ASNDatabase != "" {
+		cfg.Enrich.ASNDatabase != "" ||
+		cfg.Enrich.GeoIPDatabaseIPv4 != "" ||
+		cfg.Enrich.GeoIPDatabaseIPv6 != "" {
 		t.Fatalf("enrich defaults: %+v", cfg.Enrich)
 	}
 	if cfg.Log.Level != "info" {
@@ -457,6 +459,21 @@ func TestASNDatabasePath(t *testing.T) {
 	}
 }
 
+func TestGeoIPDatabasePaths(t *testing.T) {
+	body := "[enrich]\ngeoip_database_ipv4 = \"/var/lib/vibecollector/cache/geolite2-city-ipv4.mmdb\"\ngeoip_database_ipv6 = \"/var/lib/vibecollector/cache/geolite2-city-ipv6.mmdb\"\n"
+	path := writeConfig(t, body, 0o600)
+	cfg, err := Load(Flags{ConfigPath: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Enrich.GeoIPDatabaseIPv4 != "/var/lib/vibecollector/cache/geolite2-city-ipv4.mmdb" {
+		t.Fatal(cfg.Enrich.GeoIPDatabaseIPv4)
+	}
+	if cfg.Enrich.GeoIPDatabaseIPv6 != "/var/lib/vibecollector/cache/geolite2-city-ipv6.mmdb" {
+		t.Fatal(cfg.Enrich.GeoIPDatabaseIPv6)
+	}
+}
+
 func TestBadConfig(t *testing.T) {
 	cases := []struct {
 		name string
@@ -491,6 +508,8 @@ func TestBadConfig(t *testing.T) {
 		{"short vacuum interval", "[db]\nvacuum_interval = \"30s\"\n"},
 		{"negative vacuum interval", "[db]\nvacuum_interval = \"-1m\"\n"},
 		{"asn database newline", "[enrich]\nasn_database = \"cache/foo\\nbar\"\n"},
+		{"geoip ipv4 newline", "[enrich]\ngeoip_database_ipv4 = \"cache/foo\\nbar\"\n"},
+		{"geoip ipv6 newline", "[enrich]\ngeoip_database_ipv6 = \"cache/foo\\nbar\"\n"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

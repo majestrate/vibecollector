@@ -70,7 +70,7 @@ Install and set it up. `make install` builds the binaries, copies them into plac
     $ [ -n $EDITOR ] && $EDITOR vibecollector.toml
     $ [ -z $EDITOR ] && ( echo "open $PWD/vibecollector.toml in a text editor and make sure it looks right" ; exit 1 )
 
-Then run the final resource fetch setup for fetching auxillery external data:
+Then run the resource fetch. It downloads the IPtoASN database and the GeoLite2 City IPv4 and IPv6 databases into `$XDG_CACHE_HOME/vibecollector`, or `$HOME/.cache/vibecollector` when `XDG_CACHE_HOME` is unset, empty, or relative. An empty `enrich.asn_database`, `enrich.geoip_database_ipv4`, or `enrich.geoip_database_ipv6` uses those cache files. A missing GeoIP file leaves that address family without a city record. Both GeoIP files missing leaves GeoIP unconfigured.
 
     $ cd $HOME/.local/share/vibecollector
     $ ./bin/vibecollector-ext-resource-fetch

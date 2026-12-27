@@ -80,15 +80,20 @@ func testShutdownPipe(t *testing.T) *enrich.Pipeline {
 	cfg.Enrich.CacheEntries = 8
 	cfg.Enrich.LookupTimeout = time.Second
 	cfg.Enrich.ASNDatabase = filepath.Join(t.TempDir(), "missing.mmdb")
+	cfg.Enrich.GeoIPDatabaseIPv4 = filepath.Join(t.TempDir(), "missing-v4.mmdb")
+	cfg.Enrich.GeoIPDatabaseIPv6 = filepath.Join(t.TempDir(), "missing-v6.mmdb")
 	cfg.Enrich.GeoIPTTL = time.Hour
 	cfg.Enrich.ASNTTL = time.Hour
 	cfg.Enrich.ReputationTTL = time.Hour
-	p, closer, err := newPipeline(cfg, obs.NewCounters())
+	p, asnCloser, geoCloser, err := newPipeline(cfg, obs.NewCounters())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if closer != nil {
-		t.Cleanup(func() { _ = closer.Close() })
+	if asnCloser != nil {
+		t.Cleanup(func() { _ = asnCloser.Close() })
+	}
+	if geoCloser != nil {
+		t.Cleanup(func() { _ = geoCloser.Close() })
 	}
 	return p
 }

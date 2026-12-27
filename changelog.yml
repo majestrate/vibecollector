@@ -1,5 +1,5 @@
 - semver: "0.1.1-1"
-  date: "2026-12-27T18:37:11Z"
+  date: "2026-12-27T18:58:19Z"
   packager: "Jeff Becker <jeff@llarp.net>"
   deb:
     urgency: medium
@@ -15,6 +15,8 @@
     - note: "Log the package version at info on daemon startup."
     - note: "Log an approximate vacuum phase when it changes, and every 10 seconds while a rebuild runs."
     - note: "Store DNS DS and DNSKEY records with presentation rdata, and accept those names in the qtype filter."
+    - note: "Look up country, region, city, and coordinates from the local GeoLite2 City IPv4 and IPv6 databases."
+    - note: "Download those city databases with the IPtoASN database, and identify the fetcher with the package version and repository URL."
 - semver: "0.1.0-1"
   date: "2026-12-27T16:09:24Z"
   packager: "Jeff Becker <jeff@llarp.net>"
