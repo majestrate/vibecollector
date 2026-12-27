@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"log/slog"
 	"time"
@@ -37,12 +38,6 @@ var freeBytes = statfsFree
 // sweeperNow is the clock retention is measured from.
 // Tests replace it so a stored future timestamp can age out without sleeping.
 var sweeperNow = time.Now
-
-func deleteSQL(table, column string) string {
-	return fmt.Sprintf(`DELETE FROM %s WHERE rowid IN (
-  SELECT rowid FROM %s WHERE %s < ? LIMIT %d
-)`, table, table, column, deleteBatchRows)
-}
 
 // Sweeper deletes expired rows. It is not on the UDP path.
 // Run is safe to call once. The writer reads the disk-shed flag Sweeper sets.
@@ -118,13 +113,13 @@ func (s *Sweeper) pass(ctx context.Context) {
 	if shed {
 		budget = flowBatchesShed
 	}
-	s.deleteLimit(ctx, deleteSQL("flows", "flow_start_ms"), s.cutoff(s.raw), budget)
+	s.deleteLimit(ctx, s.db.stmts.deleteFlows, s.cutoff(s.raw), budget)
 	rollupAt := s.cutoff(s.rollup)
 	for _, table := range rollupTables {
 		if ctx.Err() != nil {
 			return
 		}
-		s.deleteLimit(ctx, deleteSQL(table, "bucket_ms"), rollupAt, rollupBatches)
+		s.deleteLimit(ctx, s.db.stmts.deleteRollup(table), rollupAt, rollupBatches)
 	}
 }
 
@@ -152,12 +147,12 @@ func (s *Sweeper) cutoff(retain time.Duration) int64 {
 	return sweeperNow().Add(-retain).UnixMilli()
 }
 
-func (s *Sweeper) deleteLimit(ctx context.Context, query string, cutoff int64, budget int) {
+func (s *Sweeper) deleteLimit(ctx context.Context, stmt *sql.Stmt, cutoff int64, budget int) {
 	for i := 0; i < budget; i++ {
 		if ctx.Err() != nil {
 			return
 		}
-		n, err := s.deleteBatch(ctx, query, cutoff)
+		n, err := s.deleteBatch(ctx, stmt, cutoff)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -174,12 +169,12 @@ func (s *Sweeper) deleteLimit(ctx context.Context, query string, cutoff int64, b
 
 // deleteBatch is one short transaction. The writer also uses BEGIN IMMEDIATE,
 // so a deferred delete here can deadlock on the lock upgrade.
-func (s *Sweeper) deleteBatch(ctx context.Context, query string, cutoff int64) (int64, error) {
-	conn, err := s.db.pool.Conn(ctx)
+func (s *Sweeper) deleteBatch(ctx context.Context, stmt *sql.Stmt, cutoff int64) (int64, error) {
+	conn, release, err := s.db.connContext(ctx)
 	if err != nil {
 		return 0, err
 	}
-	defer conn.Close()
+	defer release()
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return 0, err
 	}
@@ -189,7 +184,7 @@ func (s *Sweeper) deleteBatch(ctx context.Context, query string, cutoff int64) (
 			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
 		}
 	}()
-	res, err := conn.ExecContext(ctx, query, cutoff)
+	res, err := s.db.connExec(ctx, conn, stmt, cutoff)
 	if err != nil {
 		return 0, err
 	}

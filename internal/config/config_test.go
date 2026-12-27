@@ -323,7 +323,9 @@ func TestDefaults(t *testing.T) {
 		cfg.DB.BatchSize != 2000 ||
 		cfg.DB.BatchInterval != 500*time.Millisecond ||
 		cfg.DB.RawRetention != 6*time.Hour ||
-		cfg.DB.RollupRetention != 720*time.Hour {
+		cfg.DB.RollupRetention != 720*time.Hour ||
+		cfg.DB.VacuumOnStart ||
+		cfg.DB.VacuumInterval != 0 {
 		t.Fatalf("db defaults: %+v", cfg.DB)
 	}
 	if cfg.Enrich.GeoIPTTL != 24*time.Hour ||
@@ -336,6 +338,9 @@ func TestDefaults(t *testing.T) {
 	}
 	if cfg.Log.Level != "info" {
 		t.Fatalf("level %s", cfg.Log.Level)
+	}
+	if cfg.DNS.Database != "" || cfg.DNS.Retention != 168*time.Hour {
+		t.Fatalf("dns defaults: %+v", cfg.DNS)
 	}
 }
 
@@ -410,6 +415,8 @@ lookup_timeout = "1s"
 		cfg.DB.BatchInterval != 250*time.Millisecond ||
 		cfg.DB.RawRetention != 90*time.Minute ||
 		cfg.DB.RollupRetention != 48*time.Hour ||
+		cfg.DB.VacuumOnStart ||
+		cfg.DB.VacuumInterval != 0 ||
 		cfg.Enrich.GeoIPTTL != 12*time.Hour ||
 		cfg.Enrich.ASNTTL != 36*time.Hour ||
 		cfg.Enrich.ReputationTTL != 30*time.Minute ||
@@ -425,6 +432,16 @@ lookup_timeout = "1s"
 	}
 	if cfg.DB.RawRetention != 2*time.Hour || cfg.DB.RollupRetention != 2*time.Hour {
 		t.Fatalf("inline raw=%s rollup=%s", cfg.DB.RawRetention, cfg.DB.RollupRetention)
+	}
+
+	vacuum := "[db]\nvacuum_on_start = true\nvacuum_interval = \"24h\"\n"
+	path = writeConfig(t, vacuum, 0o600)
+	cfg, err = Load(Flags{ConfigPath: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.DB.VacuumOnStart || cfg.DB.VacuumInterval != 24*time.Hour {
+		t.Fatalf("vacuum on=%v interval=%s", cfg.DB.VacuumOnStart, cfg.DB.VacuumInterval)
 	}
 }
 
@@ -471,6 +488,8 @@ func TestBadConfig(t *testing.T) {
 		{"zero raw retention", "[db]\nraw_retention = \"0s\"\n"},
 		{"negative zero raw", "[db]\nraw_retention = \"-0s\"\n"},
 		{"zero rollup retention", "[db]\nrollup_retention = \"0h\"\n"},
+		{"short vacuum interval", "[db]\nvacuum_interval = \"30s\"\n"},
+		{"negative vacuum interval", "[db]\nvacuum_interval = \"-1m\"\n"},
 		{"asn database newline", "[enrich]\nasn_database = \"cache/foo\\nbar\"\n"},
 	}
 	for _, tc := range cases {
@@ -499,6 +518,15 @@ func TestExplicitZeroWithoutMinimumUsesDefault(t *testing.T) {
 	}
 	if cfg.UDP.TemplateIdle != 30*time.Minute {
 		t.Fatalf("template idle %s", cfg.UDP.TemplateIdle)
+	}
+	body = "[db]\nvacuum_interval = \"0s\"\nvacuum_on_start = false\n"
+	path = writeConfig(t, body, 0o600)
+	cfg, err = Load(Flags{ConfigPath: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DB.VacuumInterval != 0 || cfg.DB.VacuumOnStart {
+		t.Fatalf("vacuum interval=%s on=%v", cfg.DB.VacuumInterval, cfg.DB.VacuumOnStart)
 	}
 }
 

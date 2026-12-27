@@ -25,6 +25,7 @@ import (
 
 	"github.com/majestrate/vibecollector/internal/config"
 	"github.com/majestrate/vibecollector/internal/decode"
+	"github.com/majestrate/vibecollector/internal/dnshist"
 	"github.com/majestrate/vibecollector/internal/obs"
 	"github.com/majestrate/vibecollector/internal/store"
 	"github.com/majestrate/vibecollector/openapi"
@@ -78,6 +79,7 @@ type Server struct {
 	cache    *Cache
 	ui       fs.FS
 	asn      ASNDirectory
+	dns      *dnshist.Query
 	spec     []byte
 	mux      *http.ServeMux
 
@@ -172,6 +174,7 @@ func (s *Server) routes() {
 	}
 	s.netdbRoutes()
 	s.asnRoutes()
+	s.dnsRoutes()
 	if s.ui != nil {
 		s.mux.Handle("/", s.uiHandler())
 	}
@@ -228,6 +231,13 @@ func (s *Server) serveIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, _ = w.Write(b)
+}
+
+// SetDNS attaches the DNS history reader. A nil reader leaves the DNS routes
+// returning not_configured. Call it before the server accepts requests.
+// The query reads the separate DNS database. It does not read flows.
+func (s *Server) SetDNS(q *dnshist.Query) {
+	s.dns = q
 }
 
 // ListenAndServe binds cfg.Listen and serves until ctx is canceled.

@@ -5,7 +5,7 @@ import { clientCreds } from "./session";
 import { useFilters } from "./filters";
 import { FilterOutsideRaw, getJSON, QueryTimeout } from "./geo/fetch";
 
-const API_ERRORS = new Set(["bad_range", "query_failed", "encode", "unauthorized"]);
+const API_ERRORS = new Set(["bad_range", "bad_filter", "query_failed", "encode", "unauthorized", "not_configured", "not_found"]);
 
 let revision = 0;
 const listeners = new Set<() => void>();
@@ -44,30 +44,44 @@ interface QueryResult<T> {
 /**
  * useGET loads route whenever the shared filters, extra, or a refresh change.
  * route is the path after the prefix. extra is additional query parameters.
+ * rangeOnly sends the shared time range and omits the flow filters.
+ * enabled false skips the request and leaves data null.
  * data is null while loading and after an error, so the previous series is not shown.
  * error is FilterOutsideRaw, QueryTimeout, Unauthorized, or another Error.
  */
-export function useGET<T>(route: string, extra?: Record<string, string | undefined>): QueryResult<T> {
+export function useGET<T>(
+  route: string,
+  extra?: Record<string, string | undefined>,
+  opts?: { rangeOnly?: boolean; enabled?: boolean },
+): QueryResult<T> {
   const { filters } = useFilters();
   const rev = useRefresh();
   const extraKey = JSON.stringify(extra ?? null);
-  const key = `${rev}\n${route}\n${extraKey}\n${JSON.stringify(filters)}`;
+  const rangeOnly = opts?.rangeOnly === true;
+  const enabled = opts?.enabled !== false;
+  const key = `${rev}\n${route}\n${extraKey}\n${rangeOnly ? "range" : "filters"}\n${enabled ? "on" : "off"}\n${JSON.stringify(filters)}`;
   const [seen, setSeen] = useState(key);
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<unknown>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(enabled);
   if (seen !== key) {
     setSeen(key);
     setData(null);
     setError(null);
-    setLoading(true);
+    setLoading(enabled);
   }
-  const requestRef = useRef({ filters, extra, route });
-  requestRef.current = { filters, extra, route };
+  const requestRef = useRef({ filters, extra, route, rangeOnly, enabled });
+  requestRef.current = { filters, extra, route, rangeOnly, enabled };
   useEffect(() => {
     const current = requestRef.current;
+    if (!current.enabled) {
+      setData(null);
+      setError(null);
+      setLoading(false);
+      return;
+    }
     let cancel = false;
-    getJSON<T>(current.route, { filters: current.filters, extra: current.extra })
+    getJSON<T>(current.route, { filters: current.filters, extra: current.extra, rangeOnly: current.rangeOnly })
       .then((body) => {
         if (cancel) return;
         setData(body);
@@ -123,6 +137,9 @@ export function QueryNotice({ error, source }: { error?: unknown; source?: strin
     );
   }
   if (error instanceof QueryTimeout) return <p className="warn">The query timed out.</p>;
+  if (error instanceof Error && error.message === "not_configured") {
+    return <p className="warn">This data is not configured.</p>;
+  }
   if (error instanceof Error && API_ERRORS.has(error.message)) return <p className="warn">{error.message}</p>;
   if (error) return <p className="warn">The query failed.</p>;
   if (source === "flows") return <p className="note">These numbers were aggregated from raw flows.</p>;

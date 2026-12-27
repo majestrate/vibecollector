@@ -7,6 +7,8 @@ test("page base comes from the browser path", () => {
   expect(pageBase("/app")).toBe("/app");
   expect(pageBase("/app/")).toBe("/app");
   expect(pageBase("/app/flows")).toBe("/app");
+  expect(pageBase("/app/dns")).toBe("/app");
+  expect(appPath("/app/dns")).toBe("/dns");
   expect(pageBase("/app/callback")).toBe("/app");
   expect(pageBase("/app/credentials")).toBe("/app");
   expect(appPath("/app/talkers")).toBe("/talkers");

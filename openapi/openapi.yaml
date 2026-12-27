@@ -63,6 +63,11 @@ tags:
     description: |
       Local IPtoASN lookup and a write of missing ASN outcomes onto stored flows.
       These routes do not send addresses off the host. They are not the ASN traffic breakdown.
+  - name: dns
+    description: |
+      Captured DNS queries and responses from the separate DNS history database.
+      These routes use the same bearer token as the rest of the API.
+      An empty dns.database is 503 not_configured.
 security:
   - oauth2: [read]
 paths:
@@ -1222,6 +1227,313 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NetAbsent"
+
+  /api/v1/dns/sessions:
+    get:
+      tags: [dns]
+      operationId: listDNSSessions
+      summary: Capture runs
+      description: Capture sessions, newest first. This route does not take a time range.
+      security: [{ oauth2: [read] }]
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 50
+      responses:
+        "200":
+          description: Capture sessions.
+          content:
+            application/json:
+              schema:
+                type: object
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "503":
+          description: dns.database is empty.
+          content:
+            application/json:
+              schema:
+                type: object
+  /api/v1/dns/messages:
+    get:
+      tags: [dns]
+      operationId: listDNSMessages
+      summary: DNS query and response history
+      description: |
+        One page of captured DNS messages in the time range.
+        The same lookup on two interfaces is two rows.
+      security: [{ oauth2: [read] }]
+      parameters:
+        - $ref: "#/components/parameters/Start"
+        - $ref: "#/components/parameters/End"
+        - $ref: "#/components/parameters/Day"
+        - $ref: "#/components/parameters/Tz"
+        - name: name
+          in: query
+          schema:
+            type: string
+        - name: qtype
+          in: query
+          schema:
+            type: string
+        - name: qr
+          in: query
+          schema:
+            type: string
+            enum: [query, response]
+        - name: rcode
+          in: query
+          schema:
+            type: string
+        - name: iface
+          in: query
+          schema:
+            type: string
+        - name: proto
+          in: query
+          schema:
+            type: string
+            enum: [udp, tcp]
+        - name: src
+          in: query
+          schema:
+            type: string
+        - name: dst
+          in: query
+          schema:
+            type: string
+        - name: dns_id
+          in: query
+          schema:
+            type: integer
+        - name: paired
+          in: query
+          schema:
+            type: string
+            enum: ["true", "false"]
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 100
+            maximum: 1000
+        - name: before_id
+          in: query
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: One page of messages.
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          description: Bad range or filter.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "503":
+          description: dns.database is empty.
+  /api/v1/dns/messages/{id}:
+    get:
+      tags: [dns]
+      operationId: getDNSMessage
+      summary: One DNS message
+      description: Questions, records, and the paired query when pairing succeeded. raw=1 adds the payload as base64.
+      security: [{ oauth2: [read] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: raw
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The message.
+          content:
+            application/json:
+              schema:
+                type: object
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Unknown id.
+  /api/v1/dns/names:
+    get:
+      tags: [dns]
+      operationId: listDNSNames
+      summary: Names ranked by query count
+      security: [{ oauth2: [read] }]
+      parameters:
+        - $ref: "#/components/parameters/Start"
+        - $ref: "#/components/parameters/End"
+        - $ref: "#/components/parameters/Day"
+        - $ref: "#/components/parameters/Tz"
+        - name: qtype
+          in: query
+          schema:
+            type: string
+        - name: iface
+          in: query
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Ranked names.
+          content:
+            application/json:
+              schema:
+                type: object
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /api/v1/dns/names/{name}:
+    get:
+      tags: [dns]
+      operationId: getDNSName
+      summary: History for one name
+      security: [{ oauth2: [read] }]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+        - $ref: "#/components/parameters/Start"
+        - $ref: "#/components/parameters/End"
+        - $ref: "#/components/parameters/Day"
+        - $ref: "#/components/parameters/Tz"
+      responses:
+        "200":
+          description: Events for that name.
+          content:
+            application/json:
+              schema:
+                type: object
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /api/v1/dns/clients:
+    get:
+      tags: [dns]
+      operationId: listDNSClients
+      summary: Addresses that sent queries
+      security: [{ oauth2: [read] }]
+      parameters:
+        - $ref: "#/components/parameters/Start"
+        - $ref: "#/components/parameters/End"
+        - $ref: "#/components/parameters/Day"
+        - $ref: "#/components/parameters/Tz"
+        - name: iface
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Query sources.
+          content:
+            application/json:
+              schema:
+                type: object
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /api/v1/dns/failures:
+    get:
+      tags: [dns]
+      operationId: listDNSFailures
+      summary: Port-53 packets that failed to decode
+      security: [{ oauth2: [read] }]
+      parameters:
+        - $ref: "#/components/parameters/Start"
+        - $ref: "#/components/parameters/End"
+        - $ref: "#/components/parameters/Day"
+        - $ref: "#/components/parameters/Tz"
+        - name: iface
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Parse failures.
+          content:
+            application/json:
+              schema:
+                type: object
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /api/v1/dns/addrs:
+    get:
+      tags: [dns]
+      operationId: listDNSAddrs
+      summary: A and AAAA records inside a CIDR
+      description: |
+        Returns A or AAAA records whose address falls inside cidr.
+        An IPv4 prefix matches A. An IPv6 prefix matches AAAA.
+        A host address without a slash is a /32 or /128.
+        Default section is answer.
+      security: [{ oauth2: [read] }]
+      parameters:
+        - $ref: "#/components/parameters/Start"
+        - $ref: "#/components/parameters/End"
+        - $ref: "#/components/parameters/Day"
+        - $ref: "#/components/parameters/Tz"
+        - name: cidr
+          in: query
+          required: true
+          schema:
+            type: string
+            example: 192.0.2.0/24
+        - name: qtype
+          in: query
+          schema:
+            type: string
+            enum: [A, AAAA]
+        - name: section
+          in: query
+          schema:
+            type: string
+            enum: [answer, authority, additional, any]
+            default: answer
+        - name: name
+          in: query
+          schema:
+            type: string
+        - name: iface
+          in: query
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+        - name: before_id
+          in: query
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Matching address records.
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          description: Missing or invalid cidr, or a qtype that does not match the prefix family.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "503":
+          description: dns.database is empty.
 
   /oauth/authorize:
     get:

@@ -2,80 +2,127 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"embed"
 	"errors"
 	"fmt"
 	"io/fs"
-	"path"
-	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/majestrate/vibecollector/internal/config"
+	"github.com/pressly/goose/v3"
 
-	_ "modernc.org/libc" // Keep the sqlite v1.62.0 libc pin in the main module.
+	_ "modernc.org/libc" // Keep the pinned libc version in the main module.
 	_ "modernc.org/sqlite"
 )
 
 //go:embed migrations/*.sql
 var migrationFS embed.FS
 
-// DB is the opened pool. Writer, Sweeper, and Query use it. PutOAuthClient,
-// DeleteOAuthClient, ListOAuthClients, and OAuthSecretOK are the credential
-// directory. CreateClientProtocol, UpdateClientProtocol, DeleteClientProtocol,
-// GetClientProtocol, ListClientProtocols, and the matching ClientService
-// methods are that client's additive protocol and service rows.
-// Callers do not run SQL on DB.
+const (
+	// poolConns is the open-connection limit Open sets and Vacuum restores.
+	poolConns = 4
+	// poolIdle is the idle-connection limit Open sets and Vacuum restores.
+	poolIdle = 2
+)
+
+// DB is the opened pool. Writer, Sweeper, Query, and Vacuum use it.
+// PutOAuthClient, DeleteOAuthClient, ListOAuthClients, and OAuthSecretOK are
+// the credential directory. CreateClientProtocol, UpdateClientProtocol,
+// DeleteClientProtocol, GetClientProtocol, ListClientProtocols, and the
+// matching ClientService methods are that client's additive protocol and
+// service rows. Callers do not run SQL on DB.
+// SQL lives in the embedded sql/ files and is prepared at Open.
 type DB struct {
 	pool *sql.DB
+	// stmts are the prepared statements Open loaded from sql/.
+	stmts *stmts
+	// stmtText maps each prepared statement to the SQL Open prepared.
+	// A checked-out connection prepares that same text, because database/sql
+	// cannot bind a pool statement to one Conn.
+	stmtText map[*sql.Stmt]string
+	// deferredSQL is statement text that names asn_fill. That temp table
+	// exists only during ASN backfill, so Open does not prepare these.
+	deferredSQL map[string]string
+	// path is the database file Vacuum stats and the volume it checks.
+	path string
 	// shedRaw is set by Sweeper when the database volume is under 5 GiB free.
 	// Writer skips raw flow inserts while it is set. Rollups still update.
 	shedRaw atomic.Bool
 	// rawRetention is the horizon Query uses for raw_available_from.
 	// It is not exported. Callers pass it to Open through config.DB.
 	rawRetention time.Duration
+	// gate keeps Vacuum from running beside another statement on this pool.
+	gate sqlGate
+	// maxOpen and maxIdle are the pool limits Vacuum restores.
+	maxOpen int
+	maxIdle int
 }
 
-// Open opens or creates the SQLite database at cfg.Path, runs migrations, and
-// sets the pool to 4 connections. cfg.BusyTimeout is the lock wait placed on
+// Open opens or creates the SQLite database at cfg.Path, runs migrations,
+// prepares every statement in sql/, and sets the pool to 4 connections and 2
+// idle connections. cfg.BusyTimeout is the lock wait placed on
 // every connection as busy_timeout, in milliseconds. Every connection uses
 // the DSN pragmas: journal_mode=WAL, that busy_timeout, synchronous=NORMAL,
 // foreign_keys=ON, temp_store=MEMORY, cache_size=-64000, and
 // wal_autocheckpoint=1000. A one-shot Exec after sql.Open would set those on
 // only one connection of the pool. Open does not bind a socket.
 //
-// The result is a pool with migrations applied. A migration error is returned
-// and that version is rolled back; the caller exits without serving. Any
-// other error means cfg.Path is empty, the file could not be opened, or a
-// migration file could not be read.
+// The result is a pool with goose migrations applied and statements prepared.
+// A migration error is returned and that version is rolled back; the caller
+// exits without serving. Any other error means cfg.Path is empty, the file
+// could not be opened, a migration file could not be read, or a statement
+// could not be prepared.
 func Open(cfg config.DB) (*DB, error) {
 	if cfg.Path == "" {
 		return nil, errors.New("store: cfg.Path is empty")
-	}
-	migs, err := loadMigrations()
-	if err != nil {
-		return nil, err
 	}
 	pool, err := sql.Open("sqlite", dsn(cfg.Path, cfg.BusyTimeout))
 	if err != nil {
 		return nil, fmt.Errorf("store: open %s: %w", cfg.Path, err)
 	}
-	pool.SetMaxOpenConns(4)
-	if err := applyMigrations(pool, migs); err != nil {
+	pool.SetMaxOpenConns(poolConns)
+	pool.SetMaxIdleConns(poolIdle)
+	if err := applyMigrations(pool, migrationFS); err != nil {
 		pool.Close()
 		return nil, err
 	}
-	return &DB{pool: pool, rawRetention: cfg.RawRetention}, nil
+	prepared, texts, deferred, err := prepareAll(pool)
+	if err != nil {
+		pool.Close()
+		return nil, err
+	}
+	db := &DB{
+		pool:         pool,
+		stmts:        prepared,
+		stmtText:     texts,
+		deferredSQL:  deferred,
+		path:         cfg.Path,
+		rawRetention: cfg.RawRetention,
+		maxOpen:      poolConns,
+		maxIdle:      poolIdle,
+	}
+	// cond must point at this db.gate.mu. Copying the gate after this sets
+	// the condition on a different mutex.
+	db.gate.cond = sync.NewCond(&db.gate.mu)
+	return db, nil
 }
 
-// Close closes the connection pool. Later calls on db fail.
+// Close closes the prepared statements and the pool. Later calls on db fail.
+// A nil DB is a no-op.
 func (db *DB) Close() error {
 	if db == nil || db.pool == nil {
 		return nil
 	}
+	db.stmts.close()
+	db.stmts = nil
+	db.stmtText = nil
+	db.deferredSQL = nil
 	return db.pool.Close()
 }
 
@@ -83,8 +130,11 @@ func (db *DB) Close() error {
 // after the drain on shutdown. A nil error means SQLite accepted the
 // checkpoint. A non-nil error is the SQLite error.
 func (db *DB) Checkpoint() error {
+	if db == nil || db.pool == nil || db.stmts == nil {
+		return fmt.Errorf("%w: db", ErrNilDep)
+	}
 	var busy, logFrames, checkpointed int
-	err := db.pool.QueryRow(`PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logFrames, &checkpointed)
+	err := db.stmtQueryRow(context.Background(), db.stmts.walCheckpoint).Scan(&busy, &logFrames, &checkpointed)
 	return err
 }
 
@@ -111,129 +161,98 @@ func uriPath(filePath string) string {
 	).Replace(filePath)
 }
 
-// migration is one embedded schema change. version is the NNN prefix.
-type migration struct {
-	version int
-	name    string
-	sql     string
-}
-
-func loadMigrations() ([]migration, error) {
-	names, err := fs.Glob(migrationFS, "migrations/*.sql")
+// applyMigrations records any schema_migrations versions already present, then
+// runs pending goose files from fsys. fsys holds migrations/*.sql at its root
+// directory named migrations. A failed version is rolled back with that file.
+func applyMigrations(pool *sql.DB, fsys fs.FS) error {
+	if err := adoptLegacyMigrations(pool); err != nil {
+		return err
+	}
+	sub, err := fs.Sub(fsys, "migrations")
 	if err != nil {
-		return nil, fmt.Errorf("store: list migrations: %w", err)
+		return fmt.Errorf("store: migrations: %w", err)
 	}
-	out := make([]migration, 0, len(names))
-	seen := make(map[int]string, len(names))
-	for _, name := range names {
-		version, err := migrationVersion(name)
-		if err != nil {
-			return nil, err
-		}
-		if prev, ok := seen[version]; ok {
-			return nil, fmt.Errorf("store: migration version %d in %s and %s", version, prev, name)
-		}
-		seen[version] = name
-		body, err := migrationFS.ReadFile(name)
-		if err != nil {
-			return nil, fmt.Errorf("store: read %s: %w", name, err)
-		}
-		out = append(out, migration{
-			version: version,
-			name:    path.Base(name),
-			sql:     string(body),
-		})
+	provider, err := goose.NewProvider(goose.DialectSQLite3, pool, sub, goose.WithLogger(goose.NopLogger()))
+	if err != nil {
+		return fmt.Errorf("store: migrations: %w", err)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].version < out[j].version })
-	return out, nil
+	if _, err := provider.Up(context.Background()); err != nil {
+		return fmt.Errorf("store: migration: %w", err)
+	}
+	return nil
 }
 
-func migrationVersion(name string) (int, error) {
-	base := path.Base(name)
-	stem := strings.TrimSuffix(base, ".sql")
-	if stem == base {
-		return 0, fmt.Errorf("store: migration %s: want NNN_name.sql", base)
-	}
-	num, rest, ok := strings.Cut(stem, "_")
-	if !ok || num == "" || rest == "" {
-		return 0, fmt.Errorf("store: migration %s: want NNN_name.sql", base)
-	}
-	version, err := strconv.Atoi(num)
-	if err != nil || version < 1 {
-		return 0, fmt.Errorf("store: migration %s: bad version", base)
-	}
-	return version, nil
-}
-
-// applyMigrations runs each migration that schema_migrations does not yet
-// record. A version already present is left untouched.
-func applyMigrations(pool *sql.DB, migs []migration) error {
-	done, err := appliedVersions(pool)
+// adoptLegacyMigrations copies schema_migrations into goose_db_version when
+// this file was created by the previous runner. Goose then skips those
+// versions instead of applying 001 again.
+func adoptLegacyMigrations(pool *sql.DB) error {
+	gooseExists, err := tableExists(pool, "goose_db_version")
 	if err != nil {
 		return err
 	}
-	for _, m := range migs {
-		if done[m.version] {
-			continue
-		}
-		if err := applyOne(pool, m); err != nil {
-			return err
-		}
+	if gooseExists {
+		return nil
 	}
-	return nil
-}
-
-func appliedVersions(pool *sql.DB) (map[int]bool, error) {
-	var n int
-	if err := pool.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'`).Scan(&n); err != nil {
-		return nil, fmt.Errorf("store: read schema_migrations: %w", err)
-	}
-	done := map[int]bool{}
-	if n == 0 {
-		return done, nil
-	}
-	rows, err := pool.Query(`SELECT version FROM schema_migrations`)
+	legacyExists, err := tableExists(pool, "schema_migrations")
 	if err != nil {
-		return nil, fmt.Errorf("store: read schema_migrations: %w", err)
+		return err
+	}
+	if !legacyExists {
+		return nil
+	}
+	rows, err := pool.Query(`SELECT version FROM schema_migrations ORDER BY version`)
+	if err != nil {
+		return fmt.Errorf("store: read schema_migrations: %w", err)
 	}
 	defer rows.Close()
+	var versions []int64
 	for rows.Next() {
-		var version int
+		var version int64
 		if err := rows.Scan(&version); err != nil {
-			return nil, fmt.Errorf("store: read schema_migrations: %w", err)
+			return fmt.Errorf("store: read schema_migrations: %w", err)
 		}
-		done[version] = true
+		if version < 1 {
+			return fmt.Errorf("store: schema_migrations version %d", version)
+		}
+		versions = append(versions, version)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("store: read schema_migrations: %w", err)
+		return fmt.Errorf("store: read schema_migrations: %w", err)
 	}
-	return done, nil
-}
-
-// applyOne runs one migration in a single transaction. user_version is updated
-// there so a failure rolls the version back with the schema.
-func applyOne(pool *sql.DB, m migration) error {
+	if len(versions) == 0 {
+		return nil
+	}
 	tx, err := pool.Begin()
 	if err != nil {
-		return fmt.Errorf("store: migration %s: begin: %w", m.name, err)
+		return fmt.Errorf("store: adopt schema_migrations: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-
-	if _, err := tx.Exec(m.sql); err != nil {
-		return fmt.Errorf("store: migration %s: %w", m.name, err)
+	if _, err := tx.Exec(`CREATE TABLE goose_db_version (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		version_id INTEGER NOT NULL,
+		is_applied INTEGER NOT NULL,
+		tstamp TIMESTAMP DEFAULT (datetime('now'))
+	)`); err != nil {
+		return fmt.Errorf("store: adopt schema_migrations: %w", err)
 	}
-	appliedAt := time.Now().UTC().Format(time.RFC3339Nano)
-	if _, err := tx.Exec(
-		`INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)`,
-		m.version, m.name, appliedAt,
-	); err != nil {
-		return fmt.Errorf("store: migration %s: record version: %w", m.name, err)
+	if _, err := tx.Exec(`INSERT INTO goose_db_version (version_id, is_applied) VALUES (0, 1)`); err != nil {
+		return fmt.Errorf("store: adopt schema_migrations: %w", err)
 	}
-	if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", m.version)); err != nil {
-		return fmt.Errorf("store: migration %s: user_version: %w", m.name, err)
+	for _, version := range versions {
+		if _, err := tx.Exec(`INSERT INTO goose_db_version (version_id, is_applied) VALUES (?, 1)`, version); err != nil {
+			return fmt.Errorf("store: adopt schema_migrations: %w", err)
+		}
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("store: migration %s: commit: %w", m.name, err)
+		return fmt.Errorf("store: adopt schema_migrations: %w", err)
 	}
 	return nil
+}
+
+func tableExists(pool *sql.DB, name string) (bool, error) {
+	var n int
+	if err := pool.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, name).Scan(&n); err != nil {
+		return false, fmt.Errorf("store: look up %s: %w", name, err)
+	}
+	return n == 1, nil
 }

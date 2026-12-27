@@ -34,7 +34,6 @@ var ErrNilDep = errors.New("nil dependency")
 // not start a goroutine. errors.Is reports this sentinel.
 var ErrBadConfig = errors.New("invalid configuration")
 
-
 // Writer is the only goroutine that writes flows, exporter deltas, and the
 // rollups. It implements flow.Sink. Submit and SubmitDelta are safe for
 // concurrent callers. Run is the single writer. Sweeper deletes expired rows
@@ -300,11 +299,11 @@ func sqliteErrClass(err error) string {
 
 func (w *Writer) writeBatch(flows []flow.Flow, deltas map[deltaKey]flow.ExporterDelta, rolled rollups, shed bool) error {
 	ctx := context.Background()
-	conn, err := w.db.pool.Conn(ctx)
+	conn, release, err := w.db.connContext(ctx)
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
+	defer release()
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return err
 	}
@@ -314,23 +313,23 @@ func (w *Writer) writeBatch(flows []flow.Flow, deltas map[deltaKey]flow.Exporter
 			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
 		}
 	}()
-	if err := insertDeltas(ctx, conn, deltas); err != nil {
+	if err := insertDeltas(ctx, w.db, conn, deltas); err != nil {
 		return err
 	}
 	// Raw rows stop. Rollups below still come from this in-memory batch.
 	if !shed {
-		if err := insertFlows(ctx, conn, flows); err != nil {
+		if err := insertFlows(ctx, w.db, conn, flows); err != nil {
 			return err
 		}
 	}
-	next, asnSkip, err := w.heavy.prepare(ctx, conn, flows, rolled.asn)
+	next, asnSkip, err := w.heavy.prepare(ctx, w.db, conn, flows, rolled.asn)
 	if err != nil {
 		return err
 	}
-	if err := insertRollups(ctx, conn, rolled, asnSkip); err != nil {
+	if err := insertRollups(ctx, w.db, conn, rolled, asnSkip); err != nil {
 		return err
 	}
-	if err := next.flush(ctx, conn); err != nil {
+	if err := next.flush(ctx, w.db, conn); err != nil {
 		return err
 	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
@@ -341,26 +340,11 @@ func (w *Writer) writeBatch(flows []flow.Flow, deltas map[deltaKey]flow.Exporter
 	return nil
 }
 
-const insertExporterSQL = `INSERT INTO exporters (
-  exporter, domain, version, last_seen_ms,
-  packets, flows, malformed, missing_template,
-  gap_flows, gap_packets, gap_records
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT (exporter, domain, version) DO UPDATE SET
-  packets = packets + excluded.packets,
-  flows = flows + excluded.flows,
-  malformed = malformed + excluded.malformed,
-  missing_template = missing_template + excluded.missing_template,
-  gap_flows = gap_flows + excluded.gap_flows,
-  gap_packets = gap_packets + excluded.gap_packets,
-  gap_records = gap_records + excluded.gap_records,
-  last_seen_ms = max(last_seen_ms, excluded.last_seen_ms)`
-
-func insertDeltas(ctx context.Context, conn *sql.Conn, deltas map[deltaKey]flow.ExporterDelta) error {
+func insertDeltas(ctx context.Context, db *DB, conn *sql.Conn, deltas map[deltaKey]flow.ExporterDelta) error {
 	if len(deltas) == 0 {
 		return nil
 	}
-	stmt, err := conn.PrepareContext(ctx, insertExporterSQL)
+	stmt, err := db.connPrepare(ctx, conn, db.stmts.insertExporter)
 	if err != nil {
 		return err
 	}
@@ -377,28 +361,11 @@ func insertDeltas(ctx context.Context, conn *sql.Conn, deltas map[deltaKey]flow.
 	return nil
 }
 
-const insertFlowSQL = `INSERT INTO flows (
-  flow_start_ms, flow_end_ms, received_ms, export_time_s, time_source, clock_clamped,
-  exporter, domain, version, src, dst,
-  src_port, dst_port, ip_proto, tcp_flags, tos, flow_direction,
-  packets, octets, counter_semantics, octet_semantics,
-  out_packets, out_octets,
-  input_if, output_if, nexthop,
-  bgp_src_as, bgp_dst_as, src_mask, dst_mask,
-  sampled, sampling_interval, sampling_algorithm,
-  src_scope, dst_scope,
-  src_geo_outcome, dst_geo_outcome, src_asn_outcome, dst_asn_outcome, src_rep_outcome, dst_rep_outcome,
-  src_country, src_region, src_city, src_lat, src_lon,
-  dst_country, dst_region, dst_city, dst_lat, dst_lon,
-  src_asn, src_asn_name, dst_asn, dst_asn_name,
-  src_rep_category, src_rep_score, dst_rep_category, dst_rep_score
-) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
-
-func insertFlows(ctx context.Context, conn *sql.Conn, flows []flow.Flow) error {
+func insertFlows(ctx context.Context, db *DB, conn *sql.Conn, flows []flow.Flow) error {
 	if len(flows) == 0 {
 		return nil
 	}
-	stmt, err := conn.PrepareContext(ctx, insertFlowSQL)
+	stmt, err := db.connPrepare(ctx, conn, db.stmts.insertFlow)
 	if err != nil {
 		return err
 	}
@@ -477,54 +444,24 @@ func flowArgs(f *flow.Flow, args []any) []any {
 	)
 }
 
-const insertTrafficSQL = `INSERT INTO traffic_1m (
-  bucket_ms, exporter, ip_proto, sampled, packets, octets, flows
-) VALUES (?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT (bucket_ms, exporter, ip_proto, sampled) DO UPDATE SET
-  packets = packets + excluded.packets,
-  octets = octets + excluded.octets,
-  flows = flows + excluded.flows`
-
-const insertASNSQL = `INSERT INTO asn_1m (
-  bucket_ms, asn, direction, from_export, packets, octets, flows
-) VALUES (?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT (bucket_ms, asn, direction, from_export) DO UPDATE SET
-  packets = packets + excluded.packets,
-  octets = octets + excluded.octets,
-  flows = flows + excluded.flows`
-
-const insertASNNameSQL = `INSERT INTO asn_names (asn, name, updated_ms) VALUES (?, ?, ?)
-ON CONFLICT (asn) DO UPDATE SET
-  name = excluded.name,
-  updated_ms = excluded.updated_ms
-WHERE excluded.updated_ms >= asn_names.updated_ms`
-
-const insertGeoSQL = `INSERT INTO geo_country_5m (
-  bucket_ms, country, packets, octets, flows
-) VALUES (?, ?, ?, ?, ?)
-ON CONFLICT (bucket_ms, country) DO UPDATE SET
-  packets = packets + excluded.packets,
-  octets = octets + excluded.octets,
-  flows = flows + excluded.flows`
-
-func insertRollups(ctx context.Context, conn *sql.Conn, r rollups, asnSkip map[int64]struct{}) error {
-	if err := insertTraffic(ctx, conn, r.traffic); err != nil {
+func insertRollups(ctx context.Context, db *DB, conn *sql.Conn, r rollups, asnSkip map[int64]struct{}) error {
+	if err := insertTraffic(ctx, db, conn, r.traffic); err != nil {
 		return err
 	}
-	if err := insertASN(ctx, conn, r.asn, asnSkip); err != nil {
+	if err := insertASN(ctx, db, conn, r.asn, asnSkip); err != nil {
 		return err
 	}
-	if err := insertNames(ctx, conn, r.names); err != nil {
+	if err := insertNames(ctx, db, conn, r.names); err != nil {
 		return err
 	}
-	return insertGeo(ctx, conn, r.geo)
+	return insertGeo(ctx, db, conn, r.geo)
 }
 
-func insertTraffic(ctx context.Context, conn *sql.Conn, m map[trafficKey]counts) error {
+func insertTraffic(ctx context.Context, db *DB, conn *sql.Conn, m map[trafficKey]counts) error {
 	if len(m) == 0 {
 		return nil
 	}
-	stmt, err := conn.PrepareContext(ctx, insertTrafficSQL)
+	stmt, err := db.connPrepare(ctx, conn, db.stmts.insertTraffic)
 	if err != nil {
 		return err
 	}
@@ -537,11 +474,11 @@ func insertTraffic(ctx context.Context, conn *sql.Conn, m map[trafficKey]counts)
 	return nil
 }
 
-func insertASN(ctx context.Context, conn *sql.Conn, m map[asnKey]counts, skip map[int64]struct{}) error {
+func insertASN(ctx context.Context, db *DB, conn *sql.Conn, m map[asnKey]counts, skip map[int64]struct{}) error {
 	if len(m) == 0 {
 		return nil
 	}
-	stmt, err := conn.PrepareContext(ctx, insertASNSQL)
+	stmt, err := db.connPrepare(ctx, conn, db.stmts.insertASN)
 	if err != nil {
 		return err
 	}
@@ -557,11 +494,11 @@ func insertASN(ctx context.Context, conn *sql.Conn, m map[asnKey]counts, skip ma
 	return nil
 }
 
-func insertNames(ctx context.Context, conn *sql.Conn, m map[uint32]asnName) error {
+func insertNames(ctx context.Context, db *DB, conn *sql.Conn, m map[uint32]asnName) error {
 	if len(m) == 0 {
 		return nil
 	}
-	stmt, err := conn.PrepareContext(ctx, insertASNNameSQL)
+	stmt, err := db.connPrepare(ctx, conn, db.stmts.insertASNName)
 	if err != nil {
 		return err
 	}
@@ -574,11 +511,11 @@ func insertNames(ctx context.Context, conn *sql.Conn, m map[uint32]asnName) erro
 	return nil
 }
 
-func insertGeo(ctx context.Context, conn *sql.Conn, m map[geoKey]counts) error {
+func insertGeo(ctx context.Context, db *DB, conn *sql.Conn, m map[geoKey]counts) error {
 	if len(m) == 0 {
 		return nil
 	}
-	stmt, err := conn.PrepareContext(ctx, insertGeoSQL)
+	stmt, err := db.connPrepare(ctx, conn, db.stmts.insertGeo)
 	if err != nil {
 		return err
 	}

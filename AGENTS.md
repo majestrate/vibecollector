@@ -48,6 +48,7 @@ Cache enrichment results in memory. Give each provider its own TTL. Collapse con
   - reputation hits
   - a flat world map
   - a spherical globe
+  - captured DNS queries and responses
 - The flat map and the globe draw the same geographic aggregates for that range. The range control includes a calendar day. The default day boundary is UTC, and the display timezone is configurable.
 - Aggregate geography before drawing it. Show countries and the busiest paths between places. Drawing one mark per flow is not a supported view.
 - Ship world geometry with the UI. Map and globe rendering stays on the collector host and does not call a tile server.

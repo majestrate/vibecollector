@@ -17,6 +17,7 @@ import { FlowsView } from "./views/FlowsView";
 import { GlobeView } from "./views/GlobeView";
 import { MapView } from "./views/MapView";
 import { ReputationView } from "./views/ReputationView";
+import { DNSView } from "./views/DNSView";
 import { TalkersView } from "./views/TalkersView";
 import { TrafficView } from "./views/TrafficView";
 
@@ -189,6 +190,7 @@ export function Shell(): ReactElement {
           <NavLink to={`/reputation${linkSearch}`}>Reputation</NavLink>
           <NavLink to={`/map${linkSearch}`}>Map</NavLink>
           <NavLink to={`/globe${linkSearch}`}>Globe</NavLink>
+          <NavLink to={`/dns${linkSearch}`}>DNS</NavLink>
           <NavLink
             to="/credentials"
             onClick={() => {
@@ -312,6 +314,7 @@ export function Shell(): ReactElement {
           <Route path="/reputation" element={<ReputationView />} />
           <Route path="/map" element={<MapView filters={filters} />} />
           <Route path="/globe" element={<GlobeView filters={filters} />} />
+          <Route path="/dns" element={<DNSView />} />
           <Route path="*" element={<FlowsView />} />
         </Routes>
       </main>

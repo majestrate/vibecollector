@@ -50,7 +50,7 @@ What is painful if left unspecified, and what this plan pins down: header layout
 - One static binary (`CGO_ENABLED=0`) that receives UDP, writes SQLite, serves `/api/v1/*`, and serves the built UI from an embedded filesystem.
 - Correct v5, v9, and IPFIX over UDP, including template replacement, IPFIX withdrawal, sequence-gap accounting in the right units, sampling labels, and absolute UTC timestamps.
 - One enrichment interface, three stubs, local scope classification, per-provider TTL, singleflight, bounded caches.
-- A React UI, pnpm only, whose seven views share one range and one filter set. The flat map and the globe are two clients of one geographic aggregate.
+- A React UI, pnpm only, whose views share one range. Flow views also share one filter set. The flat map and the globe are two clients of one geographic aggregate. The DNS page uses the shared range and its own DNS filters.
 - Schema changes only through numbered SQLite migrations.
 
 ### Non-Goals
@@ -77,7 +77,7 @@ What is painful if left unspecified, and what this plan pins down: header layout
 
 **The decoder is in-tree, not goflow2 and not a CGO parser.** Packages: `internal/decode/v5`, `internal/decode/v9`, `internal/decode/ipfix`, dispatched by `internal/decode.Dispatch` on the first big-endian uint16. Template lifetime is product policy (replace on redefine, withdraw on IPFIX withdrawal, drop on exporter silence) and does not match a generic library TTL. Library facts that were checked, and the gaps, are in Alternatives Considered. Hand-waving "we will parse NetFlow" is not the plan: the byte layouts below are the spec, and golden datagrams lock them.
 
-**SQLite driver is `modernc.org/sqlite` (BSD-3, pure Go, driver name `sqlite`).** `mattn/go-sqlite3` is faster and needs cgo, which gives up the static binary. If the writer benchmark in the ingest PR cannot sustain 2,000 flows/s of the real row width, switching drivers is a contained change that does not move SQL. It is a risk mitigation, not an open choice. Pragmas that do not stick in the file (`synchronous`, `busy_timeout`, `cache_size`, `foreign_keys`, `temp_store`) are set on the DSN so every pooled connection applies them. `go.mod` pins `modernc.org/sqlite` at v1.62.0 (the version checked for this plan) and pins `modernc.org/libc` to the exact version that module's `go.mod` requires.
+**SQLite driver is `modernc.org/sqlite` (BSD-3, pure Go, driver name `sqlite`).** `mattn/go-sqlite3` is faster and needs cgo, which gives up the static binary. If the writer benchmark in the ingest PR cannot sustain 2,000 flows/s of the real row width, switching drivers is a contained change that does not move SQL. It is a risk mitigation, not an open choice. Pragmas that do not stick in the file (`synchronous`, `busy_timeout`, `cache_size`, `foreign_keys`, `temp_store`) are set on the DSN so every pooled connection applies them. `go.mod` pins `modernc.org/sqlite` at v1.62.0 (the version checked for this plan) and pins `modernc.org/libc` to the version goose and that sqlite module require.
 
 **Templates are memory-only.** `docs/usage.md` already says they start empty on restart. A template persisted across a restart can outlive an IPFIX withdrawal that happened while the process was down and will mis-decode until the next full redefine. v9 exporters must refresh templates (RFC 3954 §7 item 3 and §9). IPFIX-over-UDP exporters retransmit templates (RFC 7011 §8.4). The hold buffer covers the gap after startup. Enrichment caches are memory-only too.
 
@@ -86,6 +86,8 @@ What is painful if left unspecified, and what this plan pins down: header layout
 **v9 packets are framed by each FlowSet's Length until the UDP payload is consumed.** RFC 3954 §5.1 defines Count as the total number of records in the Export Packet (template records + options template records + data records + options data records). Section 11.1 sets Count to 7 on a packet that contains 4 FlowSets (1 template record + 3 data records + 1 options template record + 2 options data records). Cisco Collection Engine 5.0.3 Table B-24 says Count is the number of flow sets and disagrees with that example. Wireshark does not use Count as a loop bound. The walk does not stop at Count. A payload that ends before `count` FlowSets is not malformed for that reason. A Count that disagrees with the record sum increments `count_disagrees` and the packet is kept.
 
 **Raw retention default is 6 hours. Rollup retention default is 30 days.** Traffic, ASN, talker, and reputation grains are **1 minute**. Geographic grain is **5 minutes**. Grains are schema, not config. Retention durations are config. The sweeper's `flows` budget is **40 batches of 5,000 rows per minute** (200,000), above the 120,000 rows/minute a 2,000 flows/s ingest inserts. Under 5 GiB free that budget rises to 80 batches and deletes keep running while raw inserts are shed. Stored `flow_start_ms` and `flow_end_ms` are clamped into `[received_at - timestamp_max_age, received_at + timestamp_skew_slack]` before insert, so a future device clock cannot hide a row from the sweeper.
+
+**SQLite `VACUUM` is off unless configured.** `db.vacuum_on_start` runs it after migrations and before listen. `db.vacuum_interval` of `0s` leaves the timer off. A positive interval is at least one minute. The first timer pass waits one full interval, including when startup vacuum already ran. Later passes wait that interval after the previous pass returns. `VACUUM` needs about as much free space as the database file. It waits until other SQL on this process finishes, drops idle connections, and rebuilds the file while those callers wait. Known free space below the file size skips the statement. A timer pass that fails is logged and the process keeps running. A startup vacuum that fails exits 1. SIGINT or SIGTERM during startup vacuum cancels the wait and exits 1.
 
 **Heavy-hitter buckets are replaced, not added to.** The in-memory map is the source of truth for an open talker, reputation, or geo-path bucket. Every flush deletes that bucket's rows and inserts the post-prune map plus one `OTHER` row. `other_octets` does not include octets that are also stored on a kept key. A closed bucket is loaded, updated, pruned, and replaced. It is never a blind `ON CONFLICT DO UPDATE` add.
 
@@ -279,6 +281,8 @@ type HTTP struct {
 
 // DB is the SQLite file and the writer batch. BusyTimeout is also the DSN
 // busy_timeout. RawRetention and RollupRetention are the sweeper horizons.
+// VacuumOnStart runs VACUUM once after open and before listen.
+// VacuumInterval runs VACUUM on that period. Zero leaves the timer off.
 type DB struct {
 	Path            string        `toml:"path"`
 	BusyTimeout     time.Duration `toml:"busy_timeout"`
@@ -286,6 +290,8 @@ type DB struct {
 	BatchInterval   time.Duration `toml:"batch_interval"`
 	RawRetention    time.Duration `toml:"raw_retention"`
 	RollupRetention time.Duration `toml:"rollup_retention"`
+	VacuumOnStart   bool          `toml:"vacuum_on_start"`
+	VacuumInterval  time.Duration `toml:"vacuum_interval"`
 }
 
 // Enrich is the cache policy. The three TTL fields apply to not_configured,
@@ -1720,6 +1726,8 @@ batch_size = 2000
 batch_interval = "500ms"
 raw_retention = "6h"
 rollup_retention = "720h"        # 30 days
+vacuum_on_start = false          # VACUUM after open, before listen
+vacuum_interval = "0s"           # 0s off; otherwise at least 1m
 
 [enrich]
 geoip_ttl = "24h"
@@ -1766,7 +1774,7 @@ Two decode workers call `decode.Session.Accept`. Accept does not enqueue. The wo
 
 The datagram queue is the bound on packets waiting to be decoded. It is not sized for the 240,000-flow burst. That burst is absorbed only when decode keeps up and the writer is the bottleneck, by `flow_queue` and `writer_queue`.
 
-Shutdown on SIGINT or SIGTERM: close the UDP socket, stop reads, drain queues for up to 5 seconds, flush the writer, `PRAGMA wal_checkpoint(TRUNCATE)`, exit 0. A second signal exits 1 immediately.
+Shutdown on SIGINT or SIGTERM: close the UDP socket, stop reads, drain queues for up to 5 seconds, cancel the vacuum loop and wait for an in-progress `VACUUM`, stop retention deletes, flush the writer, `PRAGMA wal_checkpoint(TRUNCATE)`, exit 0. A second signal exits 1 immediately.
 
 Ingest tests use a real `127.0.0.1` UDP socket. `net.Pipe` is a stream and has no `ReadFromUDP`, so it is not the ingest fixture. `FuzzDispatch` is a `testing.F` target in this same pull request, seeded with the golden datagrams.
 
@@ -2876,17 +2884,11 @@ file:vibecollector.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_prag
 
 `synchronous=NORMAL` with WAL can drop the last uncheckpointed transactions on power loss. It does not tear a committed page. That matches "shed a batch rather than block the socket".
 
-`go.mod` requires `modernc.org/sqlite` v1.62.0 and the same `modernc.org/libc` version that v1.62.0's `go.mod` requires. Libc is not left as a floating transitive module.
+`go.mod` requires `modernc.org/sqlite` v1.62.0 and pins `modernc.org/libc` to the version goose and that sqlite module require. Libc is not left as a floating transitive module.
 
-Migrations: `internal/store/migrations/001_init.sql` is the DDL in this section, including `flow_direction`, `octet_semantics`, and `clock_clamped`. The runner applies each file in one transaction and inserts into `schema_migrations`. A failure rolls that version back and the process exits without serving. Re-opening is a no-op when the version is present. `PRAGMA user_version` is set to the same integer. There are no down migrations. Later pull requests add a new `NNN_*.sql` only for a change discovered after 001 has merged. They do not edit a merged 001. `002_oauth_clients.sql` stores OAuth clients. `003_client_netdb.sql` stores each client's additive protocol and service rows. Those tables reference `oauth_client` and delete their rows with the client. They have no filesystem path column.
+Migrations: `internal/store/migrations/001_init.sql` is the DDL in this section, including `flow_direction`, `octet_semantics`, and `clock_clamped`. Goose applies each `-- +goose Up` file in one transaction and records the version in `goose_db_version`. A failure rolls that version back and the process exits without serving. Re-opening is a no-op when the version is present. A database that still has `schema_migrations` from the previous runner is adopted into `goose_db_version` before goose runs, so 001 is not applied again. Migrations are forward-only. Later pull requests add a new `NNN_*.sql` only for a change discovered after 001 has merged. They do not edit a merged 001. `002_oauth_clients.sql` stores OAuth clients. `003_client_netdb.sql` stores each client's additive protocol and service rows. Those tables reference `oauth_client` and delete their rows with the client. They have no filesystem path column. DNS history uses the same goose runner on its own file, with `internal/dnshist/migrations/001_init.sql`.
 
 ```sql
-CREATE TABLE schema_migrations (
-  version    INTEGER PRIMARY KEY,
-  name       TEXT NOT NULL,
-  applied_at TEXT NOT NULL
-);
-
 CREATE TABLE flows (
   id                INTEGER PRIMARY KEY,
   flow_start_ms     INTEGER NOT NULL,       -- clamped
@@ -3233,7 +3235,7 @@ Bring-up order on a lab host:
 
 Safe defaults are the TOML defaults in this document: loopback HTTP, stubs, 6-hour raw retention, 30-day rollups, no token on loopback, no outbound enrichment, queue depths that hold the stated burst.
 
-Schema rollback: migrations are forward-only. Before the first start of a binary that contains a new migration, copy the database while the process is stopped (`sqlite3 src.db ".backup dst.db"`). If a migration misbehaves, stop the new binary, restore the copy, start the old binary. A binary rollback without a database restore is unsafe once `schema_migrations` has advanced. A migration that errors does not commit its version and does not leave a half-applied file; fix forward with a new migration number or restore the backup.
+Schema rollback: migrations are forward-only. Before the first start of a binary that contains a new migration, copy the database while the process is stopped (`sqlite3 src.db ".backup dst.db"`). If a migration misbehaves, stop the new binary, restore the copy, start the old binary. A binary rollback without a database restore is unsafe once `goose_db_version` has advanced. A migration that errors does not commit its version and does not leave a half-applied file; fix forward with a new migration number or restore the backup.
 
 Rollback of a bad decode is a binary rollback. The database written by a bad decoder may contain wrong rows; restore the backup if the bad window matters.
 
@@ -3372,7 +3374,7 @@ Each PR merges on its own. Tests land in the PR that introduces the behavior. `d
 - **Files:** `internal/store/sqlite.go`, `internal/store/migrations/001_init.sql`, `internal/store/migrate_test.go`.
 - **Depends on:** PR 1.
 - **Freezes:** `store.Open` and `store.DB.Checkpoint`. Later PRs call `Open`. They do not set pragmas on a connection themselves and they do not read unexported pool fields.
-- **Changes:** DSN pragmas from the Data model section, `SetMaxOpenConns(4)` after that, migration runner, the full DDL including `flow_direction`, `octet_semantics`, `clock_clamped`, and `src_region` / `dst_region` on `geo_path_5m`. Pin `modernc.org/sqlite` v1.62.0 and the `modernc.org/libc` version required by that module's `go.mod`.
+- **Changes:** DSN pragmas from the Data model section, `SetMaxOpenConns(4)` after that, goose migration runner, the full DDL including `flow_direction`, `octet_semantics`, `clock_clamped`, and `src_region` / `dst_region` on `geo_path_5m`. Pin `modernc.org/sqlite` v1.62.0 and the `modernc.org/libc` version required by that module's `go.mod`.
 - **Docs:** `[db] path` and `busy_timeout`.
 - **Tests:** empty-open, reopen, failed migration leaves the prior version, second pooled connection reports `synchronous=NORMAL` and non-zero `busy_timeout`.
 

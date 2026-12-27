@@ -1,4 +1,4 @@
-const APP_ROUTES = ["/credentials", "/callback", "/reputation", "/talkers", "/traffic", "/globe", "/flows", "/map", "/asn"];
+const APP_ROUTES = ["/credentials", "/callback", "/reputation", "/talkers", "/traffic", "/globe", "/flows", "/map", "/asn", "/dns"];
 
 /**
  * pageBase is the directory this page is mounted in.

@@ -20,6 +20,7 @@ import (
 	_ "github.com/majestrate/vibecollector/internal/decode/ipfix"
 	_ "github.com/majestrate/vibecollector/internal/decode/v5"
 	_ "github.com/majestrate/vibecollector/internal/decode/v9"
+	"github.com/majestrate/vibecollector/internal/dnshist"
 	"github.com/majestrate/vibecollector/internal/enrich"
 	"github.com/majestrate/vibecollector/internal/enrich/iptoasn"
 	"github.com/majestrate/vibecollector/internal/enrich/stub"
@@ -77,6 +78,15 @@ func run(cfg *config.Config) int {
 		slog.Error("db", "err", err)
 		return 1
 	}
+	if cfg.DB.VacuumOnStart {
+		vacCtx, vacStop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		err := db.Vacuum(vacCtx)
+		vacStop()
+		if err != nil {
+			slog.Error("sqlite vacuum", "when", "startup", "err", err)
+			return 1
+		}
+	}
 	writer, err := store.NewWriter(db, cfg.DB, counters)
 	if err != nil {
 		slog.Error("writer", "err", err)
@@ -86,6 +96,14 @@ func run(cfg *config.Config) int {
 	if err != nil {
 		slog.Error("sweeper", "err", err)
 		return 1
+	}
+	var vacuumer *store.Vacuumer
+	if cfg.DB.VacuumInterval > 0 {
+		vacuumer, err = store.NewVacuumer(db, cfg.DB)
+		if err != nil {
+			slog.Error("vacuum", "err", err)
+			return 1
+		}
 	}
 	session, err := newSession(cfg, counters)
 	if err != nil {
@@ -124,6 +142,27 @@ func run(cfg *config.Config) int {
 		}
 		return 1
 	}
+	var dnsDB *dnshist.DB
+	if cfg.DNS.Database != "" {
+		dnsDB, err = dnshist.Open(cfg.DNS)
+		if err != nil {
+			slog.Error("dns database", "err", err)
+			if asnDB != nil {
+				_ = asnDB.Close()
+			}
+			return 1
+		}
+		dnsQuery, err := dnshist.NewQuery(dnsDB)
+		if err != nil {
+			slog.Error("dns query", "err", err)
+			_ = dnsDB.Close()
+			if asnDB != nil {
+				_ = asnDB.Close()
+			}
+			return 1
+		}
+		httpSrv.SetDNS(dnsQuery)
+	}
 	// Not a child of the pipeline context: canceling HTTP must not drop the drain.
 	httpCtx, httpCancel := context.WithCancel(context.Background())
 	defer httpCancel()
@@ -143,6 +182,10 @@ func run(cfg *config.Config) int {
 	defer writerCancel()
 	sweeperCtx, sweeperCancel := context.WithCancel(context.Background())
 	defer sweeperCancel()
+	vacuumCtx, vacuumCancel := context.WithCancel(context.Background())
+	defer vacuumCancel()
+	dnsCtx, dnsCancel := context.WithCancel(context.Background())
+	defer dnsCancel()
 
 	// One ticket sequence per source IP. Dequeue order is Accept order for
 	// that IP; a shared channel alone lets a later datagram win the race.
@@ -152,6 +195,7 @@ func run(cfg *config.Config) int {
 	var pipeWG sync.WaitGroup
 	var writerWG sync.WaitGroup
 	var sweeperWG sync.WaitGroup
+	var vacuumWG sync.WaitGroup
 	var writerErr error
 	var sweeperErr error
 	writerWG.Add(1)
@@ -164,6 +208,13 @@ func run(cfg *config.Config) int {
 		defer sweeperWG.Done()
 		sweeperErr = sweeper.Run(sweeperCtx)
 	}()
+	if vacuumer != nil {
+		vacuumWG.Add(1)
+		go func() {
+			defer vacuumWG.Done()
+			_ = vacuumer.Run(vacuumCtx)
+		}()
+	}
 	drainWG.Add(1)
 	go func() {
 		defer drainWG.Done()
@@ -198,6 +249,26 @@ func run(cfg *config.Config) int {
 			}
 		}
 	}()
+	var dnsWG sync.WaitGroup
+	if dnsDB != nil {
+		dnsWG.Add(1)
+		go func() {
+			defer dnsWG.Done()
+			dnsDB.RunSweeper(dnsCtx)
+		}()
+		cap, err := dnshist.StartCapture(dnsCtx, dnsDB)
+		if err != nil {
+			slog.Error("dns capture", "err", err)
+		} else {
+			dnsWG.Add(1)
+			go func() {
+				defer dnsWG.Done()
+				if err := cap.Run(dnsCtx); err != nil && dnsCtx.Err() == nil {
+					slog.Error("dns capture", "err", err)
+				}
+			}()
+		}
+	}
 
 	exit := 0
 	sig := make(chan os.Signal, 2)
@@ -214,9 +285,11 @@ func run(cfg *config.Config) int {
 		}
 		exit = 1
 	}
-	// Pipeline.Run has returned. Stop deletes only after that drain, then
-	// flush the writer and checkpoint.
+	// Pipeline.Run has returned. Stop deletes and vacuum before the writer
+	// flush, so an in-progress VACUUM releases the database first.
+	vacuumCancel()
 	sweeperCancel()
+	vacuumWG.Wait()
 	sweeperWG.Wait()
 	if sweeperErr != nil {
 		slog.Error("sweeper", "err", sweeperErr)
@@ -246,6 +319,14 @@ func run(cfg *config.Config) int {
 	if asnDB != nil {
 		if err := asnDB.Close(); err != nil {
 			slog.Error("asn database", "err", err)
+			exit = 1
+		}
+	}
+	dnsCancel()
+	dnsWG.Wait()
+	if dnsDB != nil {
+		if err := dnsDB.Close(); err != nil {
+			slog.Error("dns database", "err", err)
 			exit = 1
 		}
 	}

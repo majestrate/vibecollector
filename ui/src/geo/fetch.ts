@@ -1,4 +1,4 @@
-import { apiSend, filterSearch } from "../api";
+import { apiSend, filterSearch, rangeSearch } from "../api";
 import type { Filters } from "../filters";
 
 /** GeoCountry is one row of the geo response. Octet totals are decimal strings. */
@@ -93,7 +93,8 @@ export class QueryTimeout extends Error {
 /**
  * getJSON loads one REST route for filters.
  * route is the path after the prefix, such as /flows.
- * filters, when set, are sent in full. extra adds route parameters such as limit.
+ * filters, when set, are sent in full. rangeOnly sends start, end, and tz
+ * and omits the flow filters. extra adds route parameters such as limit.
  * fresh bypasses the hot-query cache. The result is the parsed body.
  * It rejects with FilterOutsideRaw, QueryTimeout, Unauthorized, or LoginFailed.
  * Decimal strings and integers above 2^53 stay strings.
@@ -102,10 +103,12 @@ export async function getJSON<T>(route: string, opts?: {
   filters?: Filters;
   extra?: Record<string, string | undefined>;
   fresh?: boolean;
+  rangeOnly?: boolean;
 }): Promise<T> {
   const query = new URLSearchParams();
   if (opts?.filters) {
-    filterSearch(opts.filters).forEach((value, key) => {
+    const search = opts.rangeOnly ? rangeSearch(opts.filters) : filterSearch(opts.filters);
+    search.forEach((value, key) => {
       query.set(key, value);
     });
   }

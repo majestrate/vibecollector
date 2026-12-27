@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 )
 
@@ -50,27 +49,14 @@ func (q *Query) ASNBackfillAddrs(ctx context.Context, w ASNBackfillWindow) ([]st
 	if !w.Unbounded && !w.End.After(w.Start) {
 		return nil, ErrBadFilter
 	}
-	const outcomes = `IN ('not_configured','no_data','error')`
-	var (
-		qs   string
-		args []any
-	)
-	if w.Unbounded {
-		qs = `SELECT addr FROM (
-			SELECT src AS addr FROM flows WHERE src_asn_outcome ` + outcomes + `
-			UNION
-			SELECT dst AS addr FROM flows WHERE dst_asn_outcome ` + outcomes + `
-		) ORDER BY addr`
-	} else {
-		qs = `SELECT addr FROM (
-			SELECT src AS addr FROM flows WHERE src_asn_outcome ` + outcomes + ` AND flow_start_ms >= ? AND flow_start_ms < ?
-			UNION
-			SELECT dst AS addr FROM flows WHERE dst_asn_outcome ` + outcomes + ` AND flow_start_ms >= ? AND flow_start_ms < ?
-		) ORDER BY addr`
+	stmt := q.db.stmts.asnBackfillAddrs
+	var args []any
+	if !w.Unbounded {
+		stmt = q.db.stmts.asnBackfillAddrsWindow
 		ms0, ms1 := w.Start.UnixMilli(), w.End.UnixMilli()
 		args = []any{ms0, ms1, ms0, ms1}
 	}
-	rows, err := q.db.pool.QueryContext(ctx, qs, args...)
+	rows, err := q.db.stmtQuery(ctx, stmt, args...)
 	if err != nil {
 		return nil, mapErr(ctx, err)
 	}
@@ -115,11 +101,11 @@ func (db *DB) ApplyASNBackfill(ctx context.Context, w ASNBackfillWindow, fills [
 	if len(fills) == 0 {
 		return ASNBackfillStats{}, nil
 	}
-	conn, err := db.pool.Conn(ctx)
+	conn, release, err := db.connContext(ctx)
 	if err != nil {
 		return ASNBackfillStats{}, mapErr(ctx, err)
 	}
-	defer conn.Close()
+	defer release()
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return ASNBackfillStats{}, mapErr(ctx, err)
 	}
@@ -128,35 +114,23 @@ func (db *DB) ApplyASNBackfill(ctx context.Context, w ASNBackfillWindow, fills [
 		if !committed {
 			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
 		}
-		_, _ = conn.ExecContext(context.Background(), "DROP TABLE IF EXISTS asn_fill")
+		_, _ = db.connExec(context.Background(), conn, db.stmts.dropASNFill)
 	}()
-	if _, err := conn.ExecContext(ctx, `CREATE TEMP TABLE asn_fill (
-		addr TEXT PRIMARY KEY,
-		outcome TEXT NOT NULL,
-		asn INTEGER,
-		name TEXT
-	)`); err != nil {
+	if _, err := db.connExec(ctx, conn, db.stmts.createASNFill); err != nil {
 		return ASNBackfillStats{}, mapErr(ctx, err)
 	}
-	if err := insertFills(ctx, conn, fills); err != nil {
+	if err := insertFills(ctx, db, conn, fills); err != nil {
 		return ASNBackfillStats{}, mapErr(ctx, err)
 	}
-	src, err := updateASNSide(ctx, conn, "src", w)
+	src, err := updateASNSide(ctx, db, conn, "src", w)
 	if err != nil {
 		return ASNBackfillStats{}, mapErr(ctx, err)
 	}
-	dst, err := updateASNSide(ctx, conn, "dst", w)
+	dst, err := updateASNSide(ctx, db, conn, "dst", w)
 	if err != nil {
 		return ASNBackfillStats{}, mapErr(ctx, err)
 	}
-	if _, err := conn.ExecContext(ctx, `INSERT INTO asn_names (asn, name, updated_ms)
-		SELECT asn, name, ?
-		FROM asn_fill
-		WHERE outcome = 'value' AND name IS NOT NULL AND name != ''
-		ON CONFLICT(asn) DO UPDATE SET
-			name = excluded.name,
-			updated_ms = excluded.updated_ms
-		WHERE excluded.updated_ms >= asn_names.updated_ms`, time.Now().UTC().UnixMilli()); err != nil {
+	if _, err := db.connExecSQL(ctx, conn, "insert_asn_names_from_fill.sql", time.Now().UTC().UnixMilli()); err != nil {
 		return ASNBackfillStats{}, mapErr(ctx, err)
 	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
@@ -185,53 +159,42 @@ func validateFills(fills []ASNFill) error {
 	return nil
 }
 
-func insertFills(ctx context.Context, conn *sql.Conn, fills []ASNFill) error {
-	const chunk = 400
-	for i := 0; i < len(fills); i += chunk {
-		end := i + chunk
-		if end > len(fills) {
-			end = len(fills)
-		}
-		part := fills[i:end]
-		var b strings.Builder
-		b.WriteString(`INSERT INTO asn_fill (addr, outcome, asn, name) VALUES `)
-		args := make([]any, 0, len(part)*4)
-		for j, f := range part {
-			if j > 0 {
-				b.WriteString(",")
+func insertFills(ctx context.Context, db *DB, conn *sql.Conn, fills []ASNFill) error {
+	stmt, err := db.connPrepareSQL(ctx, conn, "insert_asn_fill.sql")
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, f := range fills {
+		var asn, name any
+		if f.Outcome == "value" {
+			asn = int64(f.Number)
+			if f.Name != "" {
+				name = f.Name
 			}
-			b.WriteString("(?,?,?,?)")
-			var asn, name any
-			if f.Outcome == "value" {
-				asn = int64(f.Number)
-				if f.Name != "" {
-					name = f.Name
-				}
-			}
-			args = append(args, f.Addr, f.Outcome, asn, name)
 		}
-		if _, err := conn.ExecContext(ctx, b.String(), args...); err != nil {
+		if _, err := stmt.ExecContext(ctx, f.Addr, f.Outcome, asn, name); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func updateASNSide(ctx context.Context, conn *sql.Conn, side string, w ASNBackfillWindow) (int64, error) {
-	qs := `UPDATE flows SET ` + side + `_asn_outcome = (SELECT outcome FROM asn_fill WHERE addr = flows.` + side + `),
-		` + side + `_asn = (SELECT asn FROM asn_fill WHERE addr = flows.` + side + `),
-		` + side + `_asn_name = (SELECT name FROM asn_fill WHERE addr = flows.` + side + `)
-		WHERE ` + side + `_asn_outcome IN ('not_configured','no_data','error')
-		AND ` + side + ` IN (SELECT addr FROM asn_fill)
-		AND (` + side + `_asn_outcome IS NOT (SELECT outcome FROM asn_fill WHERE addr = flows.` + side + `)
-			OR ` + side + `_asn IS NOT (SELECT asn FROM asn_fill WHERE addr = flows.` + side + `)
-			OR ` + side + `_asn_name IS NOT (SELECT name FROM asn_fill WHERE addr = flows.` + side + `))`
+func updateASNSide(ctx context.Context, db *DB, conn *sql.Conn, side string, w ASNBackfillWindow) (int64, error) {
+	name := "update_asn_src.sql"
+	if side == "dst" {
+		name = "update_asn_dst.sql"
+	}
 	args := []any{}
 	if !w.Unbounded {
-		qs += ` AND flow_start_ms >= ? AND flow_start_ms < ?`
+		if side == "dst" {
+			name = "update_asn_dst_window.sql"
+		} else {
+			name = "update_asn_src_window.sql"
+		}
 		args = append(args, w.Start.UnixMilli(), w.End.UnixMilli())
 	}
-	res, err := conn.ExecContext(ctx, qs, args...)
+	res, err := db.connExecSQL(ctx, conn, name, args...)
 	if err != nil {
 		return 0, err
 	}

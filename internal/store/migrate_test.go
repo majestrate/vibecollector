@@ -2,12 +2,16 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/majestrate/vibecollector/internal/config"
+	_ "modernc.org/sqlite"
 )
 
 func TestOpenAppliesMigrations(t *testing.T) {
@@ -24,38 +28,13 @@ func TestOpenAppliesMigrations(t *testing.T) {
 	if got := db.pool.Stats().MaxOpenConnections; got != 4 {
 		t.Fatalf("MaxOpenConnections = %d, want 4", got)
 	}
-	if v := userVersion(t, db); v != 3 {
-		t.Fatalf("user_version = %d, want 3", v)
-	}
-	var name string
-	if err := db.pool.QueryRow(`SELECT name FROM schema_migrations WHERE version = 1`).Scan(&name); err != nil {
-		t.Fatal(err)
-	}
-	if name != "001_init.sql" {
-		t.Fatalf("migration name %q", name)
-	}
-	if err := db.pool.QueryRow(`SELECT name FROM schema_migrations WHERE version = 2`).Scan(&name); err != nil {
-		t.Fatal(err)
-	}
-	if name != "002_oauth_clients.sql" {
-		t.Fatalf("migration name %q", name)
-	}
-	if err := db.pool.QueryRow(`SELECT name FROM schema_migrations WHERE version = 3`).Scan(&name); err != nil {
-		t.Fatal(err)
-	}
-	if name != "003_client_netdb.sql" {
-		t.Fatalf("migration name %q", name)
-	}
-	var n int
-	if err := db.pool.QueryRow(`SELECT count(*) FROM schema_migrations`).Scan(&n); err != nil {
-		t.Fatal(err)
-	}
-	if n != 3 {
-		t.Fatalf("schema_migrations rows = %d, want 3", n)
+	assertGooseVersions(t, db.pool, 1, 2, 3)
+	if objectExists(t, db, "table", "schema_migrations") {
+		t.Fatal("new database created schema_migrations")
 	}
 
 	for _, table := range []string{
-		"schema_migrations",
+		"goose_db_version",
 		"flows",
 		"exporters",
 		"traffic_1m",
@@ -99,10 +78,7 @@ func TestReopenDoesNotReapply(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var appliedAt string
-	if err := db.pool.QueryRow(`SELECT applied_at FROM schema_migrations WHERE version = 1`).Scan(&appliedAt); err != nil {
-		t.Fatal(err)
-	}
+	appliedAt := gooseStamp(t, db.pool, 1)
 	if err := db.pool.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -113,23 +89,11 @@ func TestReopenDoesNotReapply(t *testing.T) {
 	}
 	t.Cleanup(func() { db.pool.Close() })
 
-	var again string
-	if err := db.pool.QueryRow(`SELECT applied_at FROM schema_migrations WHERE version = 1`).Scan(&again); err != nil {
-		t.Fatal(err)
-	}
+	again := gooseStamp(t, db.pool, 1)
 	if again != appliedAt {
-		t.Fatalf("migration reapplied: applied_at %q then %q", appliedAt, again)
+		t.Fatalf("migration reapplied: tstamp %q then %q", appliedAt, again)
 	}
-	var n int
-	if err := db.pool.QueryRow(`SELECT count(*) FROM schema_migrations`).Scan(&n); err != nil {
-		t.Fatal(err)
-	}
-	if n != 3 {
-		t.Fatalf("schema_migrations rows = %d, want 3", n)
-	}
-	if v := userVersion(t, db); v != 3 {
-		t.Fatalf("user_version = %d, want 3", v)
-	}
+	assertGooseVersions(t, db.pool, 1, 2, 3)
 }
 
 func TestFailedMigrationLeavesPriorVersion(t *testing.T) {
@@ -141,26 +105,22 @@ func TestFailedMigrationLeavesPriorVersion(t *testing.T) {
 	}
 	// In memory, not the next NNN_*.sql file. A broken migration committed to the
 	// tree would make the next open refuse to start.
-	err = applyMigrations(db.pool, []migration{{
-		version: 4,
-		name:    "004_bad.sql",
-		sql:     "CREATE TABLE should_roll_back (id INTEGER PRIMARY KEY);\nINSERT INTO should_roll_back (id) VALUES (1);\nNOT VALID SQL;\n",
-	}})
+	fsys := migrationMap(t)
+	fsys["migrations/004_bad.sql"] = &fstest.MapFile{Data: []byte(`-- +goose Up
+CREATE TABLE should_roll_back (id INTEGER PRIMARY KEY);
+INSERT INTO should_roll_back (id) VALUES (1);
+NOT VALID SQL;
+
+-- +goose Down
+-- Forward-only. Restore a backup taken before this version.
+`)}
+	err = applyMigrations(db.pool, fsys)
 	if err == nil {
 		t.Fatal("expected migration error")
 	}
-	if v := userVersion(t, db); v != 3 {
-		t.Fatalf("user_version = %d, want 3", v)
-	}
-	var n int
-	if err := db.pool.QueryRow(`SELECT count(*) FROM schema_migrations`).Scan(&n); err != nil {
-		t.Fatal(err)
-	}
-	if n != 3 {
-		t.Fatalf("schema_migrations rows = %d, want 3", n)
-	}
+	assertGooseVersions(t, db.pool, 1, 2, 3)
 	var version4 int
-	if err := db.pool.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 4`).Scan(&version4); err != nil {
+	if err := db.pool.QueryRow(`SELECT count(*) FROM goose_db_version WHERE version_id = 4 AND is_applied = 1`).Scan(&version4); err != nil {
 		t.Fatal(err)
 	}
 	if version4 != 0 {
@@ -178,11 +138,71 @@ func TestFailedMigrationLeavesPriorVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.pool.Close() })
-	if v := userVersion(t, db); v != 3 {
-		t.Fatalf("user_version after reopen = %d, want 3", v)
-	}
+	assertGooseVersions(t, db.pool, 1, 2, 3)
 	if objectExists(t, db, "table", "should_roll_back") {
 		t.Fatal("rolled-back table reappeared")
+	}
+}
+
+func TestOpenAdoptsLegacySchemaMigrations(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	pool, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(`CREATE TABLE schema_migrations (
+		version INTEGER PRIMARY KEY,
+		name TEXT NOT NULL,
+		applied_at TEXT NOT NULL
+	)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{
+		"migrations/001_init.sql",
+		"migrations/002_oauth_clients.sql",
+		"migrations/003_client_netdb.sql",
+	} {
+		body, err := migrationFS.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(string(body)); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	for _, row := range []struct {
+		version int
+		name    string
+	}{
+		{1, "001_init.sql"},
+		{2, "002_oauth_clients.sql"},
+		{3, "003_client_netdb.sql"},
+	} {
+		if _, err := pool.Exec(
+			`INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)`,
+			row.version, row.name, "2026-01-01T00:00:00Z",
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := pool.Exec(`PRAGMA user_version = 3`); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := Open(config.DB{Path: path, BusyTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.pool.Close() })
+	assertGooseVersions(t, db.pool, 1, 2, 3)
+	if !objectExists(t, db, "table", "flows") {
+		t.Fatal("legacy flows table missing")
+	}
+	if !objectExists(t, db, "table", "schema_migrations") {
+		t.Fatal("legacy schema_migrations table missing")
 	}
 }
 
@@ -226,13 +246,61 @@ func TestSecondPooledConnectionPragmas(t *testing.T) {
 	}
 }
 
-func userVersion(t *testing.T, db *DB) int {
+func migrationMap(t *testing.T) fstest.MapFS {
 	t.Helper()
-	var v int
-	if err := db.pool.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil {
+	names, err := fs.Glob(migrationFS, "migrations/*.sql")
+	if err != nil {
 		t.Fatal(err)
 	}
-	return v
+	out := fstest.MapFS{}
+	for _, name := range names {
+		body, err := migrationFS.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out[name] = &fstest.MapFile{Data: body}
+	}
+	return out
+}
+
+func assertGooseVersions(t *testing.T, pool *sql.DB, versions ...int64) {
+	t.Helper()
+	rows, err := pool.Query(`SELECT version_id FROM goose_db_version WHERE is_applied = 1 AND version_id > 0 ORDER BY version_id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var got []int64
+	for rows.Next() {
+		var version int64
+		if err := rows.Scan(&version); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, version)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(versions) {
+		t.Fatalf("goose versions %v, want %v", got, versions)
+	}
+	for i := range versions {
+		if got[i] != versions[i] {
+			t.Fatalf("goose versions %v, want %v", got, versions)
+		}
+	}
+}
+
+func gooseStamp(t *testing.T, pool *sql.DB, version int64) string {
+	t.Helper()
+	var stamp string
+	if err := pool.QueryRow(
+		`SELECT tstamp FROM goose_db_version WHERE version_id = ? AND is_applied = 1 ORDER BY id DESC LIMIT 1`,
+		version,
+	).Scan(&stamp); err != nil {
+		t.Fatal(err)
+	}
+	return stamp
 }
 
 func objectExists(t *testing.T, db *DB, kind, name string) bool {

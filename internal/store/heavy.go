@@ -3,10 +3,10 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"math"
 	"sort"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/majestrate/vibecollector/internal/flow"
@@ -171,21 +171,21 @@ func (h *heavyState) retain() heavyState {
 	return *h
 }
 
-func (h *heavyState) prepare(ctx context.Context, conn *sql.Conn, flows []flow.Flow, asn map[asnKey]counts) (*heavyState, map[int64]struct{}, error) {
+func (h *heavyState) prepare(ctx context.Context, db *DB, conn *sql.Conn, flows []flow.Flow, asn map[asnKey]counts) (*heavyState, map[int64]struct{}, error) {
 	next := h.clone()
 	for i := range flows {
-		if err := next.addFlow(ctx, conn, &flows[i]); err != nil {
+		if err := next.addFlow(ctx, db, conn, &flows[i]); err != nil {
 			return nil, nil, err
 		}
 	}
-	skip, err := next.planASN(ctx, conn, asn)
+	skip, err := next.planASN(ctx, db, conn, asn)
 	if err != nil {
 		return nil, nil, err
 	}
 	return next, skip, nil
 }
 
-func (h *heavyState) addFlow(ctx context.Context, conn *sql.Conn, f *flow.Flow) error {
+func (h *heavyState) addFlow(ctx context.Context, db *DB, conn *sql.Conn, f *flow.Flow) error {
 	if !rollupEligible(f) {
 		return nil
 	}
@@ -193,23 +193,23 @@ func (h *heavyState) addFlow(ctx context.Context, conn *sql.Conn, f *flow.Flow) 
 	fb := fiveBucket(f.Start)
 	h.advanceMinute(mb)
 	h.advanceFive(fb)
-	if err := h.addTalker(ctx, conn, mb, "src", f.Src.String(), f.Packets, f.Octets); err != nil {
+	if err := h.addTalker(ctx, db, conn, mb, "src", f.Src.String(), f.Packets, f.Octets); err != nil {
 		return err
 	}
-	if err := h.addTalker(ctx, conn, mb, "dst", f.Dst.String(), f.Packets, f.Octets); err != nil {
+	if err := h.addTalker(ctx, db, conn, mb, "dst", f.Dst.String(), f.Packets, f.Octets); err != nil {
 		return err
 	}
 	if f.SrcEnrich.Rep.Kind == flow.OutcomeValue {
-		if err := h.addRep(ctx, conn, mb, "src", f.Src.String(), f.SrcEnrich.Rep.Category, f.Packets, f.Octets); err != nil {
+		if err := h.addRep(ctx, db, conn, mb, "src", f.Src.String(), f.SrcEnrich.Rep.Category, f.Packets, f.Octets); err != nil {
 			return err
 		}
 	}
 	if f.DstEnrich.Rep.Kind == flow.OutcomeValue {
-		if err := h.addRep(ctx, conn, mb, "dst", f.Dst.String(), f.DstEnrich.Rep.Category, f.Packets, f.Octets); err != nil {
+		if err := h.addRep(ctx, db, conn, mb, "dst", f.Dst.String(), f.DstEnrich.Rep.Category, f.Packets, f.Octets); err != nil {
 			return err
 		}
 	}
-	return h.addPath(ctx, conn, fb, f)
+	return h.addPath(ctx, db, conn, fb, f)
 }
 
 func (h *heavyState) advanceMinute(bucket int64) {
@@ -226,11 +226,11 @@ func (h *heavyState) advanceFive(bucket int64) {
 	}
 }
 
-func (h *heavyState) addTalker(ctx context.Context, conn *sql.Conn, bucket int64, dir, addr string, packets, octets uint64) error {
+func (h *heavyState) addTalker(ctx context.Context, db *DB, conn *sql.Conn, bucket int64, dir, addr string, packets, octets uint64) error {
 	if addr == otherAddr {
 		return nil
 	}
-	b, err := h.talkerBucket(ctx, conn, bucket, dir)
+	b, err := h.talkerBucket(ctx, db, conn, bucket, dir)
 	if err != nil {
 		return err
 	}
@@ -244,7 +244,7 @@ func (h *heavyState) addTalker(ctx context.Context, conn *sql.Conn, bucket int64
 	return nil
 }
 
-func (h *heavyState) talkerBucket(ctx context.Context, conn *sql.Conn, bucket int64, dir string) (*talkerBucket, error) {
+func (h *heavyState) talkerBucket(ctx context.Context, db *DB, conn *sql.Conn, bucket int64, dir string) (*talkerBucket, error) {
 	k := bucketDir{bucket: bucket, dir: dir}
 	if b, ok := h.talkers[k]; ok {
 		if b.copied {
@@ -256,7 +256,7 @@ func (h *heavyState) talkerBucket(ctx context.Context, conn *sql.Conn, bucket in
 	}
 	// Absent from memory: load the committed rows. An empty map would delete
 	// them on replace, including after a restart. This does not read raw flows.
-	b, err := loadTalker(ctx, conn, bucket, dir)
+	b, err := loadTalker(ctx, db, conn, bucket, dir)
 	if err != nil {
 		return nil, err
 	}
@@ -298,11 +298,11 @@ func (b *talkerBucket) prune(keep int) {
 	}
 }
 
-func (h *heavyState) addRep(ctx context.Context, conn *sql.Conn, bucket int64, dir, addr, cat string, packets, octets uint64) error {
+func (h *heavyState) addRep(ctx context.Context, db *DB, conn *sql.Conn, bucket int64, dir, addr, cat string, packets, octets uint64) error {
 	if addr == otherAddr {
 		return nil
 	}
-	b, err := h.repBucket(ctx, conn, bucket, dir)
+	b, err := h.repBucket(ctx, db, conn, bucket, dir)
 	if err != nil {
 		return err
 	}
@@ -317,7 +317,7 @@ func (h *heavyState) addRep(ctx context.Context, conn *sql.Conn, bucket int64, d
 	return nil
 }
 
-func (h *heavyState) repBucket(ctx context.Context, conn *sql.Conn, bucket int64, dir string) (*repBucket, error) {
+func (h *heavyState) repBucket(ctx context.Context, db *DB, conn *sql.Conn, bucket int64, dir string) (*repBucket, error) {
 	k := bucketDir{bucket: bucket, dir: dir}
 	if b, ok := h.reps[k]; ok {
 		if b.copied {
@@ -327,7 +327,7 @@ func (h *heavyState) repBucket(ctx context.Context, conn *sql.Conn, bucket int64
 		h.reps[k] = nb
 		return nb, nil
 	}
-	b, err := loadRep(ctx, conn, bucket, dir)
+	b, err := loadRep(ctx, db, conn, bucket, dir)
 	if err != nil {
 		return nil, err
 	}
@@ -372,13 +372,13 @@ func (b *repBucket) prune(keep int) {
 	}
 }
 
-func (h *heavyState) addPath(ctx context.Context, conn *sql.Conn, bucket int64, f *flow.Flow) error {
+func (h *heavyState) addPath(ctx context.Context, db *DB, conn *sql.Conn, bucket int64, f *flow.Flow) error {
 	src, srcOK := placeOf(f.SrcEnrich)
 	dst, dstOK := placeOf(f.DstEnrich)
 	if !srcOK || !dstOK {
 		return nil
 	}
-	b, err := h.pathBucket(ctx, conn, bucket)
+	b, err := h.pathBucket(ctx, db, conn, bucket)
 	if err != nil {
 		return err
 	}
@@ -395,7 +395,7 @@ func (h *heavyState) addPath(ctx context.Context, conn *sql.Conn, bucket int64, 
 	return nil
 }
 
-func (h *heavyState) pathBucket(ctx context.Context, conn *sql.Conn, bucket int64) (*pathBucket, error) {
+func (h *heavyState) pathBucket(ctx context.Context, db *DB, conn *sql.Conn, bucket int64) (*pathBucket, error) {
 	if b, ok := h.paths[bucket]; ok {
 		if b.copied {
 			return b, nil
@@ -404,7 +404,7 @@ func (h *heavyState) pathBucket(ctx context.Context, conn *sql.Conn, bucket int6
 		h.paths[bucket] = nb
 		return nb, nil
 	}
-	b, err := loadPath(ctx, conn, bucket)
+	b, err := loadPath(ctx, db, conn, bucket)
 	if err != nil {
 		return nil, err
 	}
@@ -519,7 +519,7 @@ func format1(v float64) string {
 	return strconv.FormatFloat(v, 'f', 1, 64)
 }
 
-func (h *heavyState) planASN(ctx context.Context, conn *sql.Conn, partial map[asnKey]counts) (map[int64]struct{}, error) {
+func (h *heavyState) planASN(ctx context.Context, db *DB, conn *sql.Conn, partial map[asnKey]counts) (map[int64]struct{}, error) {
 	if len(partial) == 0 {
 		return nil, nil
 	}
@@ -535,10 +535,10 @@ func (h *heavyState) planASN(ctx context.Context, conn *sql.Conn, partial map[as
 			batchASNs[k.asn] = struct{}{}
 		}
 		var existing, sentinels int
-		if err := conn.QueryRowContext(ctx, `SELECT COUNT(DISTINCT asn) FROM asn_1m WHERE bucket_ms = ? AND asn != -1`, minute).Scan(&existing); err != nil {
+		if err := db.connQueryRow(ctx, conn, db.stmts.countASNDistinct, minute).Scan(&existing); err != nil {
 			return nil, err
 		}
-		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM asn_1m WHERE bucket_ms = ? AND asn = -1`, minute).Scan(&sentinels); err != nil {
+		if err := db.connQueryRow(ctx, conn, db.stmts.countASNSentinel, minute).Scan(&sentinels); err != nil {
 			return nil, err
 		}
 		// len(batchASNs) counts every number in the batch as new, so
@@ -548,7 +548,7 @@ func (h *heavyState) planASN(ctx context.Context, conn *sql.Conn, partial map[as
 		// the post-merge check throws away.
 		union := existing + len(batchASNs)
 		if sentinels == 0 && existing > 0 && union >= asnKeep {
-			absent, err := absentASNCount(ctx, conn, minute, batchASNs)
+			absent, err := absentASNCount(ctx, db, conn, minute, batchASNs)
 			if err != nil {
 				return nil, err
 			}
@@ -557,7 +557,7 @@ func (h *heavyState) planASN(ctx context.Context, conn *sql.Conn, partial map[as
 		if sentinels == 0 && union < asnKeep {
 			continue
 		}
-		b, err := loadASN(ctx, conn, minute)
+		b, err := loadASN(ctx, db, conn, minute)
 		if err != nil {
 			return nil, err
 		}
@@ -584,7 +584,7 @@ func (h *heavyState) planASN(ctx context.Context, conn *sql.Conn, partial map[as
 
 // absentASNCount is how many ASN numbers in batch are not already stored for minute.
 // Chunks are disjoint, so summing COUNT(DISTINCT) is the size of the intersection.
-func absentASNCount(ctx context.Context, conn *sql.Conn, minute int64, batch map[int64]struct{}) (int, error) {
+func absentASNCount(ctx context.Context, db *DB, conn *sql.Conn, minute int64, batch map[int64]struct{}) (int, error) {
 	if len(batch) == 0 {
 		return 0, nil
 	}
@@ -601,7 +601,7 @@ func absentASNCount(ctx context.Context, conn *sql.Conn, minute int64, batch map
 		if j > len(asns) {
 			j = len(asns)
 		}
-		n, err := countStoredASN(ctx, conn, minute, asns[i:j])
+		n, err := countStoredASN(ctx, db, conn, minute, asns[i:j])
 		if err != nil {
 			return 0, err
 		}
@@ -610,19 +610,13 @@ func absentASNCount(ctx context.Context, conn *sql.Conn, minute int64, batch map
 	return len(asns) - present, nil
 }
 
-func countStoredASN(ctx context.Context, conn *sql.Conn, minute int64, asns []int64) (int, error) {
-	var q strings.Builder
-	q.WriteString(`SELECT COUNT(DISTINCT asn) FROM asn_1m WHERE bucket_ms = ? AND asn != -1 AND asn IN (?`)
-	args := make([]any, 1, len(asns)+1)
-	args[0] = minute
-	args = append(args, asns[0])
-	for _, asn := range asns[1:] {
-		q.WriteString(",?")
-		args = append(args, asn)
+func countStoredASN(ctx context.Context, db *DB, conn *sql.Conn, minute int64, asns []int64) (int, error) {
+	raw, err := json.Marshal(asns)
+	if err != nil {
+		return 0, err
 	}
-	q.WriteByte(')')
 	var n int
-	err := conn.QueryRowContext(ctx, q.String(), args...).Scan(&n)
+	err = db.connQueryRow(ctx, conn, db.stmts.countStoredASN, minute, string(raw)).Scan(&n)
 	return n, err
 }
 
@@ -672,73 +666,73 @@ func (b *asnBucket) prune() {
 	b.hadSentinel = true
 }
 
-func (h *heavyState) flush(ctx context.Context, conn *sql.Conn) error {
-	if err := h.flushTalkers(ctx, conn); err != nil {
+func (h *heavyState) flush(ctx context.Context, db *DB, conn *sql.Conn) error {
+	if err := h.flushTalkers(ctx, db, conn); err != nil {
 		return err
 	}
-	if err := h.flushReps(ctx, conn); err != nil {
+	if err := h.flushReps(ctx, db, conn); err != nil {
 		return err
 	}
-	if err := h.flushPaths(ctx, conn); err != nil {
+	if err := h.flushPaths(ctx, db, conn); err != nil {
 		return err
 	}
-	return h.flushASN(ctx, conn)
+	return h.flushASN(ctx, db, conn)
 }
 
-func (h *heavyState) flushTalkers(ctx context.Context, conn *sql.Conn) error {
+func (h *heavyState) flushTalkers(ctx context.Context, db *DB, conn *sql.Conn) error {
 	for k, b := range h.talkers {
 		if b == nil || !b.dirty {
 			continue
 		}
 		b.prune(talkerKeep)
-		if err := writeTalker(ctx, conn, k, b); err != nil {
+		if err := writeTalker(ctx, db, conn, k, b); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (h *heavyState) flushReps(ctx context.Context, conn *sql.Conn) error {
+func (h *heavyState) flushReps(ctx context.Context, db *DB, conn *sql.Conn) error {
 	for k, b := range h.reps {
 		if b == nil || !b.dirty {
 			continue
 		}
 		b.prune(repKeep)
-		if err := writeRep(ctx, conn, k, b); err != nil {
+		if err := writeRep(ctx, db, conn, k, b); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (h *heavyState) flushPaths(ctx context.Context, conn *sql.Conn) error {
+func (h *heavyState) flushPaths(ctx context.Context, db *DB, conn *sql.Conn) error {
 	for bucket, b := range h.paths {
 		if b == nil || !b.dirty {
 			continue
 		}
 		b.prune(pathKeep)
-		if err := writePath(ctx, conn, bucket, b); err != nil {
+		if err := writePath(ctx, db, conn, bucket, b); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (h *heavyState) flushASN(ctx context.Context, conn *sql.Conn) error {
+func (h *heavyState) flushASN(ctx context.Context, db *DB, conn *sql.Conn) error {
 	for minute, b := range h.asnReplace {
-		if err := writeASN(ctx, conn, minute, b); err != nil {
+		if err := writeASN(ctx, db, conn, minute, b); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func loadTalker(ctx context.Context, conn *sql.Conn, bucket int64, dir string) (*talkerBucket, error) {
-	rows, err := conn.QueryContext(ctx, `SELECT addr, packets, octets, flows FROM talker_1m WHERE bucket_ms = ? AND direction = ?`, bucket, dir)
+func loadTalker(ctx context.Context, db *DB, conn *sql.Conn, bucket int64, dir string) (*talkerBucket, error) {
+	rows, closeRows, err := db.connQuery(ctx, conn, db.stmts.loadTalker, bucket, dir)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer closeRows()
 	b := &talkerBucket{addrs: make(map[string]counts), copied: true}
 	for rows.Next() {
 		var addr string
@@ -765,12 +759,12 @@ func loadTalker(ctx context.Context, conn *sql.Conn, bucket int64, dir string) (
 	return b, nil
 }
 
-func loadRep(ctx context.Context, conn *sql.Conn, bucket int64, dir string) (*repBucket, error) {
-	rows, err := conn.QueryContext(ctx, `SELECT addr, category, packets, octets, flows FROM rep_1m WHERE bucket_ms = ? AND direction = ?`, bucket, dir)
+func loadRep(ctx context.Context, db *DB, conn *sql.Conn, bucket int64, dir string) (*repBucket, error) {
+	rows, closeRows, err := db.connQuery(ctx, conn, db.stmts.loadRep, bucket, dir)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer closeRows()
 	b := &repBucket{rows: make(map[repKey]counts), copied: true}
 	for rows.Next() {
 		var addr, cat string
@@ -798,10 +792,10 @@ func loadRep(ctx context.Context, conn *sql.Conn, bucket int64, dir string) (*re
 	return b, nil
 }
 
-func loadPath(ctx context.Context, conn *sql.Conn, bucket int64) (*pathBucket, error) {
+func loadPath(ctx context.Context, db *DB, conn *sql.Conn, bucket int64) (*pathBucket, error) {
 	b := &pathBucket{pairs: make(map[pathKey]counts), places: make(map[string]placeInfo), copied: true}
 	var otherOctets, otherFlows, pairsOmitted int64
-	err := conn.QueryRowContext(ctx, `SELECT octets, flows, pairs_omitted FROM geo_path_other_5m WHERE bucket_ms = ?`, bucket).Scan(&otherOctets, &otherFlows, &pairsOmitted)
+	err := db.connQueryRow(ctx, conn, db.stmts.loadPathOther, bucket).Scan(&otherOctets, &otherFlows, &pairsOmitted)
 	if err == sql.ErrNoRows {
 		err = nil
 	}
@@ -811,14 +805,11 @@ func loadPath(ctx context.Context, conn *sql.Conn, bucket int64) (*pathBucket, e
 	b.otherOctets = uint64(otherOctets)
 	b.otherFlows = uint64(otherFlows)
 	b.pairsOmitted = uint64(pairsOmitted)
-	rows, err := conn.QueryContext(ctx, `SELECT src_key, dst_key, src_kind, dst_kind,
-		src_country, dst_country, src_region, dst_region, src_city, dst_city,
-		src_lat, src_lon, dst_lat, dst_lon, packets, octets, flows
-		FROM geo_path_5m WHERE bucket_ms = ?`, bucket)
+	rows, closeRows, err := db.connQuery(ctx, conn, db.stmts.loadPath, bucket)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer closeRows()
 	for rows.Next() {
 		var srcKey, dstKey, srcKind, dstKind string
 		var srcCountry, dstCountry, srcRegion, dstRegion, srcCity, dstCity sql.NullString
@@ -854,12 +845,12 @@ func loadedPlace(kind string, country, region, city sql.NullString, lat, lon sql
 	return p
 }
 
-func loadASN(ctx context.Context, conn *sql.Conn, bucket int64) (*asnBucket, error) {
-	rows, err := conn.QueryContext(ctx, `SELECT asn, direction, from_export, packets, octets, flows FROM asn_1m WHERE bucket_ms = ?`, bucket)
+func loadASN(ctx context.Context, db *DB, conn *sql.Conn, bucket int64) (*asnBucket, error) {
+	rows, closeRows, err := db.connQuery(ctx, conn, db.stmts.loadASN, bucket)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer closeRows()
 	b := &asnBucket{rows: make(map[asnRow]counts)}
 	for rows.Next() {
 		var asn int64
@@ -890,11 +881,11 @@ func loadASN(ctx context.Context, conn *sql.Conn, bucket int64) (*asnBucket, err
 	return b, nil
 }
 
-func writeTalker(ctx context.Context, conn *sql.Conn, k bucketDir, b *talkerBucket) error {
-	if _, err := conn.ExecContext(ctx, `DELETE FROM talker_1m WHERE bucket_ms = ? AND direction = ?`, k.bucket, k.dir); err != nil {
+func writeTalker(ctx context.Context, db *DB, conn *sql.Conn, k bucketDir, b *talkerBucket) error {
+	if _, err := db.connExec(ctx, conn, db.stmts.deleteTalker, k.bucket, k.dir); err != nil {
 		return err
 	}
-	stmt, err := conn.PrepareContext(ctx, `INSERT INTO talker_1m (bucket_ms, direction, addr, packets, octets, flows) VALUES (?, ?, ?, ?, ?, ?)`)
+	stmt, err := db.connPrepare(ctx, conn, db.stmts.insertTalker)
 	if err != nil {
 		return err
 	}
@@ -911,11 +902,11 @@ func writeTalker(ctx context.Context, conn *sql.Conn, k bucketDir, b *talkerBuck
 	return err
 }
 
-func writeRep(ctx context.Context, conn *sql.Conn, k bucketDir, b *repBucket) error {
-	if _, err := conn.ExecContext(ctx, `DELETE FROM rep_1m WHERE bucket_ms = ? AND direction = ?`, k.bucket, k.dir); err != nil {
+func writeRep(ctx context.Context, db *DB, conn *sql.Conn, k bucketDir, b *repBucket) error {
+	if _, err := db.connExec(ctx, conn, db.stmts.deleteRep, k.bucket, k.dir); err != nil {
 		return err
 	}
-	stmt, err := conn.PrepareContext(ctx, `INSERT INTO rep_1m (bucket_ms, direction, addr, category, packets, octets, flows) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+	stmt, err := db.connPrepare(ctx, conn, db.stmts.insertRep)
 	if err != nil {
 		return err
 	}
@@ -932,18 +923,14 @@ func writeRep(ctx context.Context, conn *sql.Conn, k bucketDir, b *repBucket) er
 	return err
 }
 
-func writePath(ctx context.Context, conn *sql.Conn, bucket int64, b *pathBucket) error {
-	if _, err := conn.ExecContext(ctx, `DELETE FROM geo_path_5m WHERE bucket_ms = ?`, bucket); err != nil {
+func writePath(ctx context.Context, db *DB, conn *sql.Conn, bucket int64, b *pathBucket) error {
+	if _, err := db.connExec(ctx, conn, db.stmts.deleteGeoPath, bucket); err != nil {
 		return err
 	}
-	if _, err := conn.ExecContext(ctx, `DELETE FROM geo_path_other_5m WHERE bucket_ms = ?`, bucket); err != nil {
+	if _, err := db.connExec(ctx, conn, db.stmts.deleteGeoPathOther, bucket); err != nil {
 		return err
 	}
-	stmt, err := conn.PrepareContext(ctx, `INSERT INTO geo_path_5m (
-		bucket_ms, src_key, dst_key, src_kind, dst_kind,
-		src_country, dst_country, src_region, dst_region, src_city, dst_city,
-		src_lat, src_lon, dst_lat, dst_lon, packets, octets, flows
-	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+	stmt, err := db.connPrepare(ctx, conn, db.stmts.insertGeoPath)
 	if err != nil {
 		return err
 	}
@@ -959,7 +946,7 @@ func writePath(ctx context.Context, conn *sql.Conn, bucket int64, b *pathBucket)
 			return err
 		}
 	}
-	_, err = conn.ExecContext(ctx, `INSERT INTO geo_path_other_5m (bucket_ms, octets, flows, pairs_omitted) VALUES (?, ?, ?, ?)`,
+	_, err = db.connExec(ctx, conn, db.stmts.insertGeoPathOther,
 		bucket, fitInt(b.otherOctets), fitInt(b.otherFlows), fitInt(b.pairsOmitted))
 	return err
 }
@@ -975,11 +962,11 @@ func bindPlace(p placeInfo) (country, region, city, lat, lon any) {
 	return
 }
 
-func writeASN(ctx context.Context, conn *sql.Conn, bucket int64, b *asnBucket) error {
-	if _, err := conn.ExecContext(ctx, `DELETE FROM asn_1m WHERE bucket_ms = ?`, bucket); err != nil {
+func writeASN(ctx context.Context, db *DB, conn *sql.Conn, bucket int64, b *asnBucket) error {
+	if _, err := db.connExec(ctx, conn, db.stmts.deleteASN, bucket); err != nil {
 		return err
 	}
-	stmt, err := conn.PrepareContext(ctx, `INSERT INTO asn_1m (bucket_ms, asn, direction, from_export, packets, octets, flows) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+	stmt, err := db.connPrepare(ctx, conn, db.stmts.insertASNReplace)
 	if err != nil {
 		return err
 	}

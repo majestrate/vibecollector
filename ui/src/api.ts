@@ -115,14 +115,24 @@ export function parseJSON(text: string): unknown {
  * The token is not included.
  */
 export function filterSearch(filters: Filters): URLSearchParams {
-  const q = new URLSearchParams();
-  q.set("start", filters.start);
-  q.set("end", filters.end);
-  q.set("tz", filters.tz);
+  const q = rangeSearch(filters);
   for (const key of FILTER_KEYS) {
     const value = filters[key];
     if (value !== undefined && value !== "") q.set(key, value);
   }
+  return q;
+}
+
+/**
+ * rangeSearch encodes the shared time range.
+ * start, end, and tz are always set. Flow filters are omitted.
+ * The token is not included.
+ */
+export function rangeSearch(filters: Filters): URLSearchParams {
+  const q = new URLSearchParams();
+  q.set("start", filters.start);
+  q.set("end", filters.end);
+  q.set("tz", filters.tz);
   return q;
 }
 

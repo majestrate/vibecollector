@@ -2,7 +2,9 @@
 
 VibeCollector is a single-host NetFlow collector. It listens for NetFlow from routers, switches, and probes, stores the flows on disk, and shows them in a web UI.
 
-Network devices already summarize conversations into flows: who talked to whom, on which ports, for how long, and how many packets and bytes moved. VibeCollector receives those summaries. It does not capture packets.
+Network devices already summarize conversations into flows: who talked to whom, on which ports, for how long, and how many packets and bytes moved. VibeCollector receives those summaries.
+
+When `dns.database` is set, the daemon also captures DNS on port 53 on every up interface, stores each query and response in that separate SQLite file, and serves the history on the authenticated REST API. The packaged unit grants `CAP_NET_RAW` and `CAP_NET_ADMIN` so that capture can open packet sockets and request promiscuous mode. `make install` runs `$(SUDO) setcap` and sets those same capabilities on the installed binary. `SUDO` defaults to `sudo`.
 
 ## What it accepts
 
@@ -17,6 +19,8 @@ The listen address and port are configurable. The default port is UDP 2055, whic
 ## What it stores
 
 Flows are written to a SQLite database on the collector host. The database is the copy the UI reads. The UI shows stored flows and rollups, so a refresh does not depend on a device exporting at that moment.
+
+Old flows and rollups are deleted on a retention schedule. Those deletes leave free pages in the file until SQLite rebuilds it. `db.vacuum_on_start` runs that rebuild once after the database opens and before the collector listens. `db.vacuum_interval` runs it again on a period while the process is up. `0s` leaves the timer off. The two settings are independent, and the timer's first pass waits one full interval. A vacuum needs about as much free disk as the database file. Readers and writers wait until it finishes. A failed startup vacuum stops the process. A failed timer pass is logged and the collector keeps running. The shortest timer period is one minute.
 
 Each stored flow keeps the endpoints, ports, protocol, packet and byte counts, timing, the exporter that sent it, and sampling information when the exporter included it. Sampled flows are labeled as sampled. Byte and packet totals on a sampled export are the sampled counts, not a reconstructed full-traffic estimate.
 
@@ -38,7 +42,7 @@ Lookup results are cached in memory. GeoIP and ASN change slowly. Reputation cha
 
 ## What the UI is for
 
-The web UI is a React application for exploring the collected data. Every view uses the same time range and the same filters, so a day you select is the same day in every view. The range control includes a calendar day. Day boundaries default to UTC, and you can display another timezone.
+The web UI is a React application for exploring the collected data. Every view uses the same time range, so a day you select is the same day in every view. Flow views also share the same filters. The DNS page uses that range and its own DNS filters. The range control includes a calendar day. Day boundaries default to UTC, and you can display another timezone.
 
 The views are:
 
@@ -49,8 +53,9 @@ The views are:
 - reputation hits
 - a flat world map
 - a spherical globe
+- captured DNS queries and responses
 
-The map and the globe draw the same geographic aggregate. World geometry ships with the UI. Neither view contacts a tile service. Flows, traffic, top talkers, ASN, and reputation read the database as well.
+The map and the globe draw the same geographic aggregate. World geometry ships with the UI. Neither view contacts a tile service. Flows, traffic, top talkers, ASN, and reputation read the database as well. The DNS page uses the same time range and reads the DNS history file. It lists messages, names, clients, parse failures, capture sessions, and A or AAAA records inside a CIDR. Flow filters on the bar are not applied to DNS.
 
 The daemon serves the API behind these views. A production install also serves the built UI from the daemon. During development the UI runs through pnpm and talks to that API.
 

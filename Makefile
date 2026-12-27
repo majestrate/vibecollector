@@ -3,6 +3,7 @@
 PREFIX  ?= /usr/local
 BINDIR  ?= $(PREFIX)/bin
 DESTDIR ?=
+SUDO    ?= sudo
 
 _OUT ?= out
 _BINS := $(_OUT)/vibecollector out/vibecollector-manage out/vibecollector-genconf out/vibecollector-ext-resource-fetch
@@ -57,6 +58,7 @@ clean: clean-ui clean-bins clean-package
 install:
 	install -d $(DESTDIR)$(BINDIR)
 	install -m 755 $(_OUT)/vibecollector $(DESTDIR)$(BINDIR)/vibecollector
+	$(SUDO) setcap cap_net_raw,cap_net_admin+ep $(DESTDIR)$(BINDIR)/vibecollector
 	install -m 755 $(_OUT)/vibecollector-manage $(DESTDIR)$(BINDIR)/vibecollector-manage
 	install -m 755 $(_OUT)/vibecollector-genconf $(DESTDIR)$(BINDIR)/vibecollector-genconf
 	install -m 755 $(_OUT)/vibecollector-ext-resource-fetch $(DESTDIR)$(BINDIR)/vibecollector-ext-resource-fetch

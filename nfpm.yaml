@@ -4,7 +4,7 @@
 name: "vibecollector"
 arch: "amd64"
 platform: "linux"
-version: "0.0.1"
+version: "0.1.0"
 section: "default"
 priority: "extra"
 provides:

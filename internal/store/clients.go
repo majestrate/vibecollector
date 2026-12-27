@@ -38,14 +38,11 @@ func (db *DB) PutOAuthClient(ctx context.Context, id, secret string) (replaced b
 		return false, fmt.Errorf("%w", ErrBadClient)
 	}
 	var n int
-	err = db.pool.QueryRowContext(ctx, `SELECT count(*) FROM oauth_client WHERE client_id = ?`, id).Scan(&n)
+	err = db.stmtQueryRow(ctx, db.stmts.countOAuthClient, id).Scan(&n)
 	if err != nil {
 		return false, err
 	}
-	_, err = db.pool.ExecContext(ctx, `
-		INSERT INTO oauth_client (client_id, secret_hash, created_at)
-		VALUES (?, ?, ?)
-		ON CONFLICT(client_id) DO UPDATE SET secret_hash = excluded.secret_hash`,
+	_, err = db.stmtExec(ctx, db.stmts.putOAuthClient,
 		id, secretHash(secret), time.Now().UTC().Format(time.RFC3339Nano),
 	)
 	if err != nil {
@@ -60,7 +57,7 @@ func (db *DB) DeleteOAuthClient(ctx context.Context, id string) (removed bool, e
 	if db == nil {
 		return false, fmt.Errorf("%w: db", ErrNilDep)
 	}
-	res, err := db.pool.ExecContext(ctx, `DELETE FROM oauth_client WHERE client_id = ?`, id)
+	res, err := db.stmtExec(ctx, db.stmts.deleteOAuthClient, id)
 	if err != nil {
 		return false, err
 	}
@@ -78,7 +75,7 @@ func (db *DB) ListOAuthClients(ctx context.Context) ([]OAuthClient, error) {
 	if db == nil {
 		return nil, fmt.Errorf("%w: db", ErrNilDep)
 	}
-	rows, err := db.pool.QueryContext(ctx, `SELECT client_id, created_at FROM oauth_client ORDER BY client_id`)
+	rows, err := db.stmtQuery(ctx, db.stmts.listOAuthClients)
 	if err != nil {
 		return nil, err
 	}
@@ -113,7 +110,7 @@ func (db *DB) OAuthClientExists(ctx context.Context, id string) (bool, error) {
 		return false, nil
 	}
 	var n int
-	err := db.pool.QueryRowContext(ctx, `SELECT count(*) FROM oauth_client WHERE client_id = ?`, id).Scan(&n)
+	err := db.stmtQueryRow(ctx, db.stmts.countOAuthClient, id).Scan(&n)
 	if err != nil {
 		return false, err
 	}
@@ -132,7 +129,7 @@ func (db *DB) OAuthSecretOK(ctx context.Context, id, secret string) (bool, error
 		return false, nil
 	}
 	var stored string
-	err := db.pool.QueryRowContext(ctx, `SELECT secret_hash FROM oauth_client WHERE client_id = ?`, id).Scan(&stored)
+	err := db.stmtQueryRow(ctx, db.stmts.getOAuthSecret, id).Scan(&stored)
 	if errors.Is(err, sql.ErrNoRows) {
 		subtle.ConstantTimeCompare([]byte(got), []byte(strings.Repeat("0", len(got))))
 		return false, nil

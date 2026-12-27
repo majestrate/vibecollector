@@ -1,9 +1,4 @@
-CREATE TABLE schema_migrations (
-  version    INTEGER PRIMARY KEY,
-  name       TEXT NOT NULL,
-  applied_at TEXT NOT NULL
-);
-
+-- +goose Up
 CREATE TABLE flows (
   id                INTEGER PRIMARY KEY,
   flow_start_ms     INTEGER NOT NULL,       -- clamped
@@ -173,3 +168,6 @@ CREATE TABLE geo_path_other_5m (
   flows          INTEGER NOT NULL,
   pairs_omitted  INTEGER NOT NULL
 );
+
+-- +goose Down
+-- Forward-only. Restore a backup taken before this version.

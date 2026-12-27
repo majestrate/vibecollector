@@ -64,8 +64,14 @@ type tomlDoc struct {
 	HTTP   tomlHTTP   `toml:"http"`
 	OAuth2 tomlOAuth2 `toml:"oauth2"`
 	DB     tomlDB     `toml:"db"`
+	DNS    tomlDNS    `toml:"dns"`
 	Enrich tomlEnrich `toml:"enrich"`
 	Log    tomlLog    `toml:"log"`
+}
+
+type tomlDNS struct {
+	Database  string       `toml:"database"`
+	Retention durationText `toml:"retention"`
 }
 
 type tomlUDP struct {
@@ -103,6 +109,8 @@ type tomlDB struct {
 	BatchInterval   durationText `toml:"batch_interval"`
 	RawRetention    durationText `toml:"raw_retention"`
 	RollupRetention durationText `toml:"rollup_retention"`
+	VacuumOnStart   bool         `toml:"vacuum_on_start"`
+	VacuumInterval  durationText `toml:"vacuum_interval"`
 }
 
 type tomlEnrich struct {
@@ -152,6 +160,12 @@ func documentValue(c *Config) tomlDoc {
 			BatchInterval:   durationText(c.DB.BatchInterval),
 			RawRetention:    durationText(c.DB.RawRetention),
 			RollupRetention: durationText(c.DB.RollupRetention),
+			VacuumOnStart:   c.DB.VacuumOnStart,
+			VacuumInterval:  durationText(c.DB.VacuumInterval),
+		},
+		DNS: tomlDNS{
+			Database:  c.DNS.Database,
+			Retention: durationText(c.DNS.Retention),
 		},
 		Enrich: tomlEnrich{
 			GeoIPTTL:      durationText(c.Enrich.GeoIPTTL),

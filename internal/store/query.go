@@ -115,17 +115,19 @@ var ErrQueryTimeout = errors.New("query_timeout")
 // The API encodes it as bad_range. It is not cached.
 var ErrBadFilter = errors.New("bad_filter")
 
-// Query reads stored aggregates and raw flows. Methods take a context the
-// API creates with a 5-second timeout. They bind every filter value.
-// They do not interpolate the cursor or the filter into SQL text.
+// Query reads stored aggregates and raw flows through the statements prepared
+// at Open. Methods take a context the API creates with a 5-second timeout.
+// They bind every filter value. They do not interpolate the cursor or the
+// filter into SQL text.
 type Query struct {
 	db *DB
 }
 
-// NewQuery stores the pool. A nil db returns ErrNilDep.
-// raw_available_from is computed from the retention Open recorded on db.
+// NewQuery stores the pool. A nil db, or a db whose statements were not
+// prepared, returns ErrNilDep. raw_available_from is computed from the
+// retention Open recorded on db.
 func NewQuery(db *DB) (*Query, error) {
-	if db == nil {
+	if db == nil || db.stmts == nil {
 		return nil, fmt.Errorf("%w: db", ErrNilDep)
 	}
 	return &Query{db: db}, nil
@@ -339,7 +341,6 @@ const (
 	topLimitDefault = 100
 	topLimitMax     = 100
 	geoPathCap      = 100
-	eligibleSQL     = "counter_semantics = 'delta' AND octet_semantics = 'ip'"
 )
 
 // Flows returns one keyset page. Source is always the flows table.
@@ -368,20 +369,15 @@ func (q *Query) Flows(ctx context.Context, f Filter) (FlowPage, error) {
 		page.Truncated = true
 		return page, nil
 	}
-	w := newWhere("flow_start_ms >= ? AND flow_start_ms < ?", f.Start.UnixMilli(), f.End.UnixMilli())
-	bindFlowFilters(&w, f, true)
+	args := []any{f.Start.UnixMilli(), f.End.UnixMilli()}
+	args = append(args, flowFilterArgs(f, true)...)
+	cursorSet := 0
 	if cur.set {
 		// The cursor string is decoded to two integers. Those integers are bound.
-		w.and("(flow_start_ms > ? OR (flow_start_ms = ? AND id > ?))", cur.ms, cur.ms, cur.id)
+		cursorSet = 1
 	}
-	qs := `SELECT id, flow_start_ms, flow_end_ms, exporter, domain, version, src, dst,
-		src_port, dst_port, ip_proto, packets, octets, counter_semantics, octet_semantics,
-		flow_direction, sampled, sampling_interval, sampling_algorithm, clock_clamped,
-		bgp_src_as, bgp_dst_as, src_scope, dst_scope,
-		src_geo_outcome, dst_geo_outcome, src_asn_outcome, dst_asn_outcome, src_rep_outcome, dst_rep_outcome,
-		src_asn, src_asn_name, dst_asn, dst_asn_name
-		FROM flows WHERE ` + w.sql + ` ORDER BY flow_start_ms, id LIMIT ?`
-	rows, err := q.db.pool.QueryContext(ctx, qs, append(w.args, lim+1)...)
+	args = append(args, cursorSet, cur.ms, cur.ms, cur.id, lim+1)
+	rows, err := q.db.stmtQuery(ctx, q.db.stmts.listFlows, args...)
 	if err != nil {
 		return page, mapErr(ctx, err)
 	}
@@ -562,9 +558,7 @@ func (q *Query) Exporters(ctx context.Context) ([]ExporterRow, error) {
 	if err := q.ready(ctx); err != nil {
 		return nil, err
 	}
-	rows, err := q.db.pool.QueryContext(ctx, `SELECT exporter, domain, version, last_seen_ms,
-		packets, flows, malformed, missing_template, gap_flows, gap_packets, gap_records
-		FROM exporters ORDER BY last_seen_ms DESC, exporter, domain, version`)
+	rows, err := q.db.stmtQuery(ctx, q.db.stmts.listExporters)
 	if err != nil {
 		return nil, mapErr(ctx, err)
 	}
@@ -700,63 +694,98 @@ func encodeCursor(ms, id int64) string {
 	return base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf("%d,%d", ms, id)))
 }
 
-type wh struct {
-	sql  string
-	args []any
-}
-
-func newWhere(base string, args ...any) wh {
-	return wh{sql: base, args: append([]any{}, args...)}
-}
-
-func (w *wh) and(expr string, args ...any) {
-	w.sql += " AND (" + expr + ")"
-	w.args = append(w.args, args...)
-}
-
-func bindFlowFilters(w *wh, f Filter, repSubstr bool) {
+// flowFilterArgs binds every optional flow filter. An unset filter uses the
+// sentinel that the prepared SQL treats as "match every row".
+func flowFilterArgs(f Filter, repSubstr bool) []any {
+	src, dst := "", ""
 	if f.Src != nil {
-		w.and("src = ?", f.Src.String())
+		src = f.Src.String()
 	}
 	if f.Dst != nil {
-		w.and("dst = ?", f.Dst.String())
+		dst = f.Dst.String()
 	}
+	port, srcPort, dstPort := -1, -1, -1
 	if f.Port != nil {
-		w.and("src_port = ? OR dst_port = ?", int(*f.Port), int(*f.Port))
+		port = int(*f.Port)
 	}
 	if f.SrcPort != nil {
-		w.and("src_port = ?", int(*f.SrcPort))
+		srcPort = int(*f.SrcPort)
 	}
 	if f.DstPort != nil {
-		w.and("dst_port = ?", int(*f.DstPort))
+		dstPort = int(*f.DstPort)
 	}
+	protoMode, proto := 0, 0
 	if f.noProtocol {
-		w.and("ip_proto IS NULL")
+		protoMode = 1
 	} else if f.Proto != nil {
-		w.and("ip_proto = ?", int(*f.Proto))
+		protoMode = 2
+		proto = int(*f.Proto)
 	}
+	exporter := ""
 	if f.Exporter != nil {
-		w.and("exporter = ?", f.Exporter.String())
+		exporter = f.Exporter.String()
 	}
+	country := ""
 	if f.Country != nil {
-		w.and("src_country = ? OR dst_country = ?", *f.Country, *f.Country)
+		country = *f.Country
 	}
+	asn := int64(-1)
 	if f.ASN != nil {
-		n := int64(*f.ASN)
-		w.and(`(src_asn_outcome = 'value' AND src_asn = ?)
-			OR (src_asn_outcome != 'value' AND bgp_src_as = ?)
-			OR (dst_asn_outcome = 'value' AND dst_asn = ?)
-			OR (dst_asn_outcome != 'value' AND bgp_dst_as = ?)`, n, n, n, n)
+		asn = int64(*f.ASN)
 	}
+	reputation := ""
+	repMode := 0
 	if f.Reputation != nil {
+		reputation = *f.Reputation
 		if repSubstr {
-			w.and("instr(IFNULL(src_rep_category, ''), ?) > 0 OR instr(IFNULL(dst_rep_category, ''), ?) > 0", *f.Reputation, *f.Reputation)
-		} else {
-			w.and("(src_rep_outcome = 'value' AND src_rep_category = ?) OR (dst_rep_outcome = 'value' AND dst_rep_category = ?)", *f.Reputation, *f.Reputation)
+			repMode = 1
 		}
 	}
+	sampled := -1
 	if f.Sampled != nil {
-		w.and("sampled = ?", boolInt(*f.Sampled))
+		sampled = boolInt(*f.Sampled)
+	}
+	return []any{
+		src, src,
+		dst, dst,
+		port, port, port,
+		srcPort, srcPort,
+		dstPort, dstPort,
+		protoMode, protoMode, protoMode, proto,
+		exporter, exporter,
+		country, country, country,
+		asn, asn, asn, asn, asn,
+		reputation, repMode, reputation, reputation, repMode, reputation, reputation,
+		sampled, sampled,
+	}
+}
+
+func flowRangeArgs(f Filter, repSubstr bool) []any {
+	args := []any{f.Start.UnixMilli(), f.End.UnixMilli()}
+	return append(args, flowFilterArgs(f, repSubstr)...)
+}
+
+func timeseriesRollupArgs(f Filter) []any {
+	exporter := ""
+	if f.Exporter != nil {
+		exporter = f.Exporter.String()
+	}
+	protoMode, proto := 0, 0
+	if f.noProtocol {
+		protoMode = 1
+	} else if f.Proto != nil {
+		protoMode = 2
+		proto = int(*f.Proto)
+	}
+	sampled := -1
+	if f.Sampled != nil {
+		sampled = boolInt(*f.Sampled)
+	}
+	return []any{
+		f.Start.UnixMilli(), f.End.UnixMilli(),
+		exporter, exporter,
+		protoMode, protoMode, protoMode, proto,
+		sampled, sampled,
 	}
 }
 
@@ -801,25 +830,11 @@ func geoUnsupported(f Filter) bool {
 }
 
 func (q *Query) timeseriesRollup(ctx context.Context, f Filter, out Timeseries) (Timeseries, error) {
-	w := newWhere("bucket_ms >= ? AND bucket_ms < ?", f.Start.UnixMilli(), f.End.UnixMilli())
-	if f.Exporter != nil {
-		w.and("exporter = ?", f.Exporter.String())
-	}
-	if f.noProtocol {
-		w.and("ip_proto = -1")
-	} else if f.Proto != nil {
-		w.and("ip_proto = ?", int(*f.Proto))
-	}
-	if f.Sampled != nil {
-		w.and("sampled = ?", boolInt(*f.Sampled))
-	}
-	bucket := "bucket_ms"
+	stmt := q.db.stmts.timeseriesRollup1m
 	if out.Grain == "1h" {
-		bucket = "(bucket_ms / 3600000) * 3600000"
+		stmt = q.db.stmts.timeseriesRollup1h
 	}
-	qs := `SELECT ` + bucket + ` AS b, sampled, SUM(packets), SUM(octets)
-		FROM traffic_1m WHERE ` + w.sql + ` GROUP BY b, sampled ORDER BY b, sampled`
-	pts, err := q.scanPoints(ctx, qs, w.args...)
+	pts, err := q.scanPoints(ctx, stmt, timeseriesRollupArgs(f)...)
 	if err != nil {
 		return out, err
 	}
@@ -827,11 +842,7 @@ func (q *Query) timeseriesRollup(ctx context.Context, f Filter, out Timeseries) 
 }
 
 func (q *Query) timeseriesFlows(ctx context.Context, f Filter, out Timeseries) (Timeseries, error) {
-	w := newWhere("flow_start_ms >= ? AND flow_start_ms < ? AND "+eligibleSQL, f.Start.UnixMilli(), f.End.UnixMilli())
-	bindFlowFilters(&w, f, true)
-	qs := `SELECT (flow_start_ms / 60000) * 60000 AS b, sampled, SUM(packets), SUM(octets)
-		FROM flows WHERE ` + w.sql + ` GROUP BY b, sampled ORDER BY b, sampled`
-	pts, err := q.scanPoints(ctx, qs, w.args...)
+	pts, err := q.scanPoints(ctx, q.db.stmts.timeseriesFlows, flowRangeArgs(f, true)...)
 	if err != nil {
 		return out, err
 	}
@@ -866,8 +877,8 @@ func u64Count(n uint64) *big.Int {
 	return new(big.Int).SetUint64(n)
 }
 
-func (q *Query) scanPoints(ctx context.Context, qs string, args ...any) ([]pt, error) {
-	rows, err := q.db.pool.QueryContext(ctx, qs, args...)
+func (q *Query) scanPoints(ctx context.Context, stmt *sql.Stmt, args ...any) ([]pt, error) {
+	rows, err := q.db.stmtQuery(ctx, stmt, args...)
 	if err != nil {
 		return nil, mapErr(ctx, err)
 	}
@@ -903,23 +914,20 @@ func seriesFrom(pts []pt, sampled *bool) []Series {
 }
 
 func (q *Query) talkersRollup(ctx context.Context, f Filter, by string, lim int, out Talkers) (Talkers, error) {
-	w := newWhere("bucket_ms >= ? AND bucket_ms < ? AND direction = ? AND addr != '*'", f.Start.UnixMilli(), f.End.UnixMilli(), by)
+	addr := ""
 	if by == "src" && f.Src != nil {
-		w.and("addr = ?", f.Src.String())
+		addr = f.Src.String()
 	}
 	if by == "dst" && f.Dst != nil {
-		w.and("addr = ?", f.Dst.String())
+		addr = f.Dst.String()
 	}
-	qs := `SELECT addr, SUM(packets), SUM(octets), SUM(flows) FROM talker_1m WHERE ` + w.sql + `
-		GROUP BY addr ORDER BY SUM(octets) DESC, addr LIMIT ?`
-	rows, err := q.scanTalkers(ctx, qs, append(w.args, lim)...)
+	rows, err := q.scanTalkers(ctx, q.db.stmts.talkersRollup,
+		f.Start.UnixMilli(), f.End.UnixMilli(), by, addr, addr, lim)
 	if err != nil {
 		return out, err
 	}
 	out.Rows = rows
-	other, err := q.oneUint(ctx, `SELECT COALESCE(SUM(octets), 0) FROM talker_1m
-		WHERE bucket_ms >= ? AND bucket_ms < ? AND direction = ? AND addr = '*'`,
-		f.Start.UnixMilli(), f.End.UnixMilli(), by)
+	other, err := q.oneUint(ctx, q.db.stmts.talkersOther, f.Start.UnixMilli(), f.End.UnixMilli(), by)
 	if err != nil {
 		return out, err
 	}
@@ -929,15 +937,12 @@ func (q *Query) talkersRollup(ctx context.Context, f Filter, by string, lim int,
 }
 
 func (q *Query) talkersFlows(ctx context.Context, f Filter, by string, lim int, out Talkers) (Talkers, error) {
-	col := "src"
+	stmt := q.db.stmts.talkersFlowsSrc
 	if by == "dst" {
-		col = "dst"
+		stmt = q.db.stmts.talkersFlowsDst
 	}
-	w := newWhere("flow_start_ms >= ? AND flow_start_ms < ? AND "+eligibleSQL, f.Start.UnixMilli(), f.End.UnixMilli())
-	bindFlowFilters(&w, f, true)
-	qs := `SELECT ` + col + `, SUM(packets), SUM(octets), COUNT(*) FROM flows WHERE ` + w.sql + `
-		GROUP BY ` + col + ` ORDER BY SUM(octets) DESC, ` + col + ` LIMIT ?`
-	rows, err := q.scanTalkers(ctx, qs, append(w.args, lim)...)
+	args := append(flowRangeArgs(f, true), lim)
+	rows, err := q.scanTalkers(ctx, stmt, args...)
 	if err != nil {
 		return out, err
 	}
@@ -945,8 +950,8 @@ func (q *Query) talkersFlows(ctx context.Context, f Filter, by string, lim int, 
 	return out, nil
 }
 
-func (q *Query) scanTalkers(ctx context.Context, qs string, args ...any) ([]TalkerRow, error) {
-	rows, err := q.db.pool.QueryContext(ctx, qs, args...)
+func (q *Query) scanTalkers(ctx context.Context, stmt *sql.Stmt, args ...any) ([]TalkerRow, error) {
+	rows, err := q.db.stmtQuery(ctx, stmt, args...)
 	if err != nil {
 		return nil, mapErr(ctx, err)
 	}
@@ -970,18 +975,11 @@ func (q *Query) scanTalkers(ctx context.Context, qs string, args ...any) ([]Talk
 }
 
 func (q *Query) asnsRollup(ctx context.Context, f Filter, lim int, out ASNs) (ASNs, error) {
-	w := newWhere("a.bucket_ms >= ? AND a.bucket_ms < ?", f.Start.UnixMilli(), f.End.UnixMilli())
+	asn := int64(-1)
 	if f.ASN != nil {
-		w.and("a.asn = ?", int64(*f.ASN))
+		asn = int64(*f.ASN)
 	}
-	qs := `SELECT a.asn, CASE WHEN a.asn = -1 THEN '' ELSE COALESCE(MAX(n.name), '') END,
-		a.direction, a.from_export, SUM(a.packets), SUM(a.octets), SUM(a.flows)
-		FROM asn_1m a LEFT JOIN asn_names n ON n.asn = a.asn
-		WHERE ` + w.sql + `
-		GROUP BY a.asn, a.direction, a.from_export
-		ORDER BY SUM(a.octets) DESC, a.asn, a.direction, a.from_export
-		LIMIT ?`
-	rows, err := q.scanASNs(ctx, qs, append(w.args, lim)...)
+	rows, err := q.scanASNs(ctx, q.db.stmts.asnsRollup, f.Start.UnixMilli(), f.End.UnixMilli(), asn, asn, lim)
 	if err != nil {
 		return out, err
 	}
@@ -990,30 +988,10 @@ func (q *Query) asnsRollup(ctx context.Context, f Filter, lim int, out ASNs) (AS
 }
 
 func (q *Query) asnsFlows(ctx context.Context, f Filter, lim int, out ASNs) (ASNs, error) {
-	w := newWhere("flow_start_ms >= ? AND flow_start_ms < ? AND "+eligibleSQL, f.Start.UnixMilli(), f.End.UnixMilli())
-	bindFlowFilters(&w, f, true)
-	qs := `SELECT asn, MAX(name), direction, from_export, SUM(packets), SUM(octets), SUM(flows) FROM (
-		SELECT CASE WHEN src_asn_outcome = 'value' THEN src_asn ELSE bgp_src_as END AS asn,
-			CASE WHEN src_asn_outcome = 'value' THEN IFNULL(src_asn_name, '') ELSE '' END AS name,
-			'src' AS direction,
-			CASE WHEN src_asn_outcome = 'value' THEN 0 ELSE 1 END AS from_export,
-			packets, octets, 1 AS flows
-		FROM flows WHERE ` + w.sql + `
-			AND ((src_asn_outcome = 'value' AND src_asn IS NOT NULL) OR (src_asn_outcome != 'value' AND bgp_src_as IS NOT NULL))
-		UNION ALL
-		SELECT CASE WHEN dst_asn_outcome = 'value' THEN dst_asn ELSE bgp_dst_as END,
-			CASE WHEN dst_asn_outcome = 'value' THEN IFNULL(dst_asn_name, '') ELSE '' END,
-			'dst',
-			CASE WHEN dst_asn_outcome = 'value' THEN 0 ELSE 1 END,
-			packets, octets, 1
-		FROM flows WHERE ` + w.sql + `
-			AND ((dst_asn_outcome = 'value' AND dst_asn IS NOT NULL) OR (dst_asn_outcome != 'value' AND bgp_dst_as IS NOT NULL))
-	) GROUP BY asn, direction, from_export
-	ORDER BY SUM(octets) DESC, asn, direction, from_export
-	LIMIT ?`
-	args := append(append([]any{}, w.args...), w.args...)
+	side := flowRangeArgs(f, true)
+	args := append(append([]any{}, side...), side...)
 	args = append(args, lim)
-	rows, err := q.scanASNs(ctx, qs, args...)
+	rows, err := q.scanASNs(ctx, q.db.stmts.asnsFlows, args...)
 	if err != nil {
 		return out, err
 	}
@@ -1021,8 +999,8 @@ func (q *Query) asnsFlows(ctx context.Context, f Filter, lim int, out ASNs) (ASN
 	return out, nil
 }
 
-func (q *Query) scanASNs(ctx context.Context, qs string, args ...any) ([]ASNRow, error) {
-	rows, err := q.db.pool.QueryContext(ctx, qs, args...)
+func (q *Query) scanASNs(ctx context.Context, stmt *sql.Stmt, args ...any) ([]ASNRow, error) {
+	rows, err := q.db.stmtQuery(ctx, stmt, args...)
 	if err != nil {
 		return nil, mapErr(ctx, err)
 	}
@@ -1047,24 +1025,17 @@ func (q *Query) scanASNs(ctx context.Context, qs string, args ...any) ([]ASNRow,
 }
 
 func (q *Query) repRollup(ctx context.Context, f Filter, lim int, out Reputation) (Reputation, error) {
-	w := newWhere("bucket_ms >= ? AND bucket_ms < ? AND addr != '*'", f.Start.UnixMilli(), f.End.UnixMilli())
+	cat := ""
 	if f.Reputation != nil {
-		w.and("category = ?", *f.Reputation)
+		cat = *f.Reputation
 	}
-	qs := `SELECT direction, addr, category, SUM(packets), SUM(octets), SUM(flows)
-		FROM rep_1m WHERE ` + w.sql + `
-		GROUP BY direction, addr, category
-		ORDER BY SUM(octets) DESC, direction, addr, category
-		LIMIT ?`
-	rows, err := q.scanReps(ctx, qs, append(w.args, lim)...)
+	rows, err := q.scanReps(ctx, q.db.stmts.repRollup, f.Start.UnixMilli(), f.End.UnixMilli(), cat, cat, lim)
 	if err != nil {
 		return out, err
 	}
 	out.Rows = rows
 	if f.Reputation == nil {
-		other, err := q.oneUint(ctx, `SELECT COALESCE(SUM(octets), 0) FROM rep_1m
-			WHERE bucket_ms >= ? AND bucket_ms < ? AND addr = '*'`,
-			f.Start.UnixMilli(), f.End.UnixMilli())
+		other, err := q.oneUint(ctx, q.db.stmts.repOther, f.Start.UnixMilli(), f.End.UnixMilli())
 		if err != nil {
 			return out, err
 		}
@@ -1075,25 +1046,15 @@ func (q *Query) repRollup(ctx context.Context, f Filter, lim int, out Reputation
 }
 
 func (q *Query) repFlows(ctx context.Context, f Filter, lim int, out Reputation) (Reputation, error) {
-	w := newWhere("flow_start_ms >= ? AND flow_start_ms < ? AND "+eligibleSQL, f.Start.UnixMilli(), f.End.UnixMilli())
-	bindFlowFilters(&w, f, false)
+	side := flowRangeArgs(f, false)
 	cat := ""
 	if f.Reputation != nil {
 		cat = *f.Reputation
 	}
-	qs := `SELECT direction, addr, category, SUM(packets), SUM(octets), SUM(flows) FROM (
-		SELECT 'src' AS direction, src AS addr, src_rep_category AS category, packets, octets, 1 AS flows
-		FROM flows WHERE ` + w.sql + ` AND src_rep_outcome = 'value' AND src_rep_category != '' AND (? = '' OR src_rep_category = ?)
-		UNION ALL
-		SELECT 'dst', dst, dst_rep_category, packets, octets, 1
-		FROM flows WHERE ` + w.sql + ` AND dst_rep_outcome = 'value' AND dst_rep_category != '' AND (? = '' OR dst_rep_category = ?)
-	) GROUP BY direction, addr, category
-	ORDER BY SUM(octets) DESC, direction, addr, category
-	LIMIT ?`
-	args := append(append([]any{}, w.args...), cat, cat)
-	args = append(args, w.args...)
+	args := append(append([]any{}, side...), cat, cat)
+	args = append(args, side...)
 	args = append(args, cat, cat, lim)
-	rows, err := q.scanReps(ctx, qs, args...)
+	rows, err := q.scanReps(ctx, q.db.stmts.repFlows, args...)
 	if err != nil {
 		return out, err
 	}
@@ -1101,8 +1062,8 @@ func (q *Query) repFlows(ctx context.Context, f Filter, lim int, out Reputation)
 	return out, nil
 }
 
-func (q *Query) scanReps(ctx context.Context, qs string, args ...any) ([]RepRow, error) {
-	rows, err := q.db.pool.QueryContext(ctx, qs, args...)
+func (q *Query) scanReps(ctx context.Context, stmt *sql.Stmt, args ...any) ([]RepRow, error) {
+	rows, err := q.db.stmtQuery(ctx, stmt, args...)
 	if err != nil {
 		return nil, mapErr(ctx, err)
 	}
@@ -1130,10 +1091,7 @@ func (q *Query) geoRollup(ctx context.Context, f Filter, lim int, out Geo) (Geo,
 	if f.Country != nil {
 		country = *f.Country
 	}
-	cRows, err := q.db.pool.QueryContext(ctx, `SELECT country, SUM(packets), SUM(octets), SUM(flows)
-		FROM geo_country_5m
-		WHERE bucket_ms >= ? AND bucket_ms < ? AND (? = '' OR country = ?)
-		GROUP BY country ORDER BY SUM(octets) DESC, country`,
+	cRows, err := q.db.stmtQuery(ctx, q.db.stmts.geoCountriesRollup,
 		f.Start.UnixMilli(), f.End.UnixMilli(), country, country)
 	if err != nil {
 		return out, mapErr(ctx, err)
@@ -1142,16 +1100,7 @@ func (q *Query) geoRollup(ctx context.Context, f Filter, lim int, out Geo) (Geo,
 	if err != nil {
 		return out, err
 	}
-	pRows, err := q.db.pool.QueryContext(ctx, `SELECT src_kind, dst_kind,
-		IFNULL(src_country, ''), IFNULL(dst_country, ''),
-		IFNULL(src_region, ''), IFNULL(dst_region, ''),
-		IFNULL(src_city, ''), IFNULL(dst_city, ''),
-		src_lat, src_lon, dst_lat, dst_lon,
-		SUM(packets), SUM(octets), SUM(flows)
-		FROM geo_path_5m
-		WHERE bucket_ms >= ? AND bucket_ms < ? AND (? = '' OR src_country = ? OR dst_country = ?)
-		GROUP BY src_key, dst_key
-		ORDER BY SUM(octets) DESC, src_key, dst_key`,
+	pRows, err := q.db.stmtQuery(ctx, q.db.stmts.geoPathsRollup,
 		f.Start.UnixMilli(), f.End.UnixMilli(), country, country, country)
 	if err != nil {
 		return out, mapErr(ctx, err)
@@ -1170,30 +1119,19 @@ func (q *Query) geoRollup(ctx context.Context, f Filter, lim int, out Geo) (Geo,
 }
 
 func (q *Query) geoFlows(ctx context.Context, f Filter, lim int, out Geo) (Geo, error) {
-	w := newWhere("flow_start_ms >= ? AND flow_start_ms < ? AND "+eligibleSQL, f.Start.UnixMilli(), f.End.UnixMilli())
 	// Country is applied per end below so a peer country is not listed.
 	saved := f.Country
 	f.Country = nil
-	bindFlowFilters(&w, f, true)
+	side := flowRangeArgs(f, true)
 	f.Country = saved
 	country := ""
 	if saved != nil {
 		country = *saved
 	}
-	place := func(end string) string {
-		return `(` + end + `_scope = 'global' AND ` + end + `_geo_outcome = 'value' AND IFNULL(` + end + `_country, '') != '')`
-	}
-	cSQL := `SELECT country, SUM(packets), SUM(octets), SUM(flows) FROM (
-		SELECT src_country AS country, packets, octets, 1 AS flows FROM flows
-		WHERE ` + w.sql + ` AND ` + place("src") + ` AND (? = '' OR src_country = ?)
-		UNION ALL
-		SELECT dst_country, packets, octets, 1 FROM flows
-		WHERE ` + w.sql + ` AND ` + place("dst") + ` AND (? = '' OR dst_country = ?)
-	) GROUP BY country ORDER BY SUM(octets) DESC, country`
-	args := append(append([]any{}, w.args...), country, country)
-	args = append(args, w.args...)
+	args := append(append([]any{}, side...), country, country)
+	args = append(args, side...)
 	args = append(args, country, country)
-	cRows, err := q.db.pool.QueryContext(ctx, cSQL, args...)
+	cRows, err := q.db.stmtQuery(ctx, q.db.stmts.geoCountriesFlows, args...)
 	if err != nil {
 		return out, mapErr(ctx, err)
 	}
@@ -1201,25 +1139,8 @@ func (q *Query) geoFlows(ctx context.Context, f Filter, lim int, out Geo) (Geo, 
 	if err != nil {
 		return out, err
 	}
-	pathSQL := `SELECT src_kind, dst_kind, src_country, dst_country, src_region, dst_region, src_city, dst_city,
-		src_lat, src_lon, dst_lat, dst_lon, SUM(packets), SUM(octets), COUNT(*)
-		FROM (
-			SELECT ` + kindExpr("src") + ` AS src_kind, ` + kindExpr("dst") + ` AS dst_kind,
-				src_country, dst_country,
-				CASE WHEN src_lat IS NOT NULL AND IFNULL(src_city, '') != '' THEN IFNULL(src_region, '') ELSE '' END AS src_region,
-				CASE WHEN dst_lat IS NOT NULL AND IFNULL(dst_city, '') != '' THEN IFNULL(dst_region, '') ELSE '' END AS dst_region,
-				CASE WHEN src_lat IS NOT NULL AND IFNULL(src_city, '') != '' THEN src_city ELSE '' END AS src_city,
-				CASE WHEN dst_lat IS NOT NULL AND IFNULL(dst_city, '') != '' THEN dst_city ELSE '' END AS dst_city,
-				ROUND(src_lat * 10) / 10 AS src_lat, ROUND(src_lon * 10) / 10 AS src_lon,
-				ROUND(dst_lat * 10) / 10 AS dst_lat, ROUND(dst_lon * 10) / 10 AS dst_lon, packets, octets,
-				` + placeKey("src") + ` AS src_key, ` + placeKey("dst") + ` AS dst_key
-			FROM flows WHERE ` + w.sql + `
-		) WHERE src_key IS NOT NULL AND dst_key IS NOT NULL
-			AND (? = '' OR src_country = ? OR dst_country = ?)
-		GROUP BY src_key, dst_key
-		ORDER BY SUM(octets) DESC, src_key, dst_key`
-	pargs := append(append([]any{}, w.args...), country, country, country)
-	pRows, err := q.db.pool.QueryContext(ctx, pathSQL, pargs...)
+	pargs := append(append([]any{}, side...), country, country, country)
+	pRows, err := q.db.stmtQuery(ctx, q.db.stmts.geoPathsFlows, pargs...)
 	if err != nil {
 		return out, mapErr(ctx, err)
 	}
@@ -1231,24 +1152,15 @@ func (q *Query) geoFlows(ctx context.Context, f Filter, lim int, out Geo) (Geo, 
 	return out, nil
 }
 
-func kindExpr(end string) string {
-	return `CASE
-		WHEN ` + end + `_scope != 'global' OR ` + end + `_geo_outcome != 'value' OR IFNULL(` + end + `_country, '') = '' THEN NULL
-		WHEN ` + end + `_lat IS NOT NULL AND IFNULL(` + end + `_city, '') != '' THEN 'city'
-		WHEN ` + end + `_lat IS NOT NULL THEN 'coord'
-		ELSE 'country' END`
+// rowScan is the cursor a query method walks. Close releases the shared slot.
+type rowScan interface {
+	Next() bool
+	Scan(dest ...any) error
+	Err() error
+	Close() error
 }
 
-func placeKey(end string) string {
-	return `CASE
-		WHEN ` + end + `_scope != 'global' OR ` + end + `_geo_outcome != 'value' OR IFNULL(` + end + `_country, '') = '' THEN NULL
-		WHEN ` + end + `_lat IS NOT NULL AND IFNULL(` + end + `_city, '') != '' AND IFNULL(` + end + `_region, '') != '' THEN 'city:' || ` + end + `_country || ':' || ` + end + `_region || ':' || ` + end + `_city
-		WHEN ` + end + `_lat IS NOT NULL AND IFNULL(` + end + `_city, '') != '' THEN 'city:' || ` + end + `_country || ':-:' || ` + end + `_city
-		WHEN ` + end + `_lat IS NOT NULL THEN 'coord:' || ` + end + `_country || ':' || printf('%.1f', ROUND(` + end + `_lat * 10) / 10) || ':' || printf('%.1f', ROUND(` + end + `_lon * 10) / 10)
-		ELSE 'cc:' || ` + end + `_country END`
-}
-
-func scanCountries(ctx context.Context, rows *sql.Rows) ([]GeoCountry, error) {
+func scanCountries(ctx context.Context, rows rowScan) ([]GeoCountry, error) {
 	defer rows.Close()
 	out := []GeoCountry{}
 	for rows.Next() {
@@ -1268,7 +1180,7 @@ func scanCountries(ctx context.Context, rows *sql.Rows) ([]GeoCountry, error) {
 	return out, nil
 }
 
-func scanPaths(ctx context.Context, rows *sql.Rows) ([]GeoPath, error) {
+func scanPaths(ctx context.Context, rows rowScan) ([]GeoPath, error) {
 	defer rows.Close()
 	out := []GeoPath{}
 	for rows.Next() {
@@ -1311,8 +1223,7 @@ func makePlace(kind, country, region, city string, lat, lon sql.NullFloat64) Geo
 
 func (q *Query) otherPaths(ctx context.Context, start, end time.Time) (octets uint64, pairs int64, err error) {
 	var o, p sql.NullInt64
-	err = q.db.pool.QueryRowContext(ctx, `SELECT COALESCE(SUM(octets), 0), COALESCE(SUM(pairs_omitted), 0)
-		FROM geo_path_other_5m WHERE bucket_ms >= ? AND bucket_ms < ?`, start.UnixMilli(), end.UnixMilli()).Scan(&o, &p)
+	err = q.db.stmtQueryRow(ctx, q.db.stmts.geoPathOther, start.UnixMilli(), end.UnixMilli()).Scan(&o, &p)
 	if err != nil {
 		return 0, 0, mapErr(ctx, err)
 	}
@@ -1341,15 +1252,15 @@ func capPaths(paths []GeoPath, lim int, pairs int64, other uint64, includeOther 
 	return paths[:lim], omitted, extra
 }
 
-func (q *Query) oneUint(ctx context.Context, qs string, args ...any) (uint64, error) {
+func (q *Query) oneUint(ctx context.Context, stmt *sql.Stmt, args ...any) (uint64, error) {
 	var n sql.NullInt64
-	if err := q.db.pool.QueryRowContext(ctx, qs, args...).Scan(&n); err != nil {
+	if err := q.db.stmtQueryRow(ctx, stmt, args...).Scan(&n); err != nil {
 		return 0, mapErr(ctx, err)
 	}
 	return u64(n.Int64), nil
 }
 
-func scanFlow(rows *sql.Rows) (FlowRow, int64, int64, error) {
+func scanFlow(rows rowScan) (FlowRow, int64, int64, error) {
 	var row FlowRow
 	var startMS, endMS int64
 	var srcPort, dstPort, proto, dir, interval, algo sql.NullInt64

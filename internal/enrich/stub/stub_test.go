@@ -9,9 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	"golang.org/x/tools/go/packages"
 	"github.com/majestrate/vibecollector/internal/enrich"
 	"github.com/majestrate/vibecollector/internal/flow"
+	"golang.org/x/tools/go/packages"
 )
 
 func TestStubNotConfigured(t *testing.T) {
@@ -62,8 +62,8 @@ func TestImportGraph(t *testing.T) {
 		t.Fatalf("loaded %#v", pkgs)
 	}
 	allowed := map[string]bool{
-		"context":                       true,
-		"net/netip":                     true,
+		"context":   true,
+		"net/netip": true,
 		"github.com/majestrate/vibecollector/internal/enrich": true,
 	}
 	if len(stubPkg.Imports) != len(allowed) {

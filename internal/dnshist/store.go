@@ -1,0 +1,317 @@
+package dnshist
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"net/netip"
+	"sync"
+	"time"
+
+	"github.com/majestrate/vibecollector/internal/config"
+
+	_ "modernc.org/sqlite"
+)
+
+// DB is the DNS history file. Query reads it. The capture writer inserts into it.
+// SQL lives in the embedded sql/ files and is prepared at Open.
+type DB struct {
+	pool      *sql.DB
+	path      string
+	retention time.Duration
+	stmts     *stmts
+	mu        sync.Mutex
+	session   int64
+	pending   map[pairKey]pendingQuery
+}
+
+type pairKey struct {
+	id                   uint16
+	client, server       string
+	clientPort, servPort uint16
+	proto                string
+}
+
+type pendingQuery struct {
+	id int64
+	at time.Time
+}
+
+// Event is one captured DNS datagram or reassembled TCP message, or a parse failure.
+type Event struct {
+	Time    time.Time
+	Iface   string
+	IPVer   int
+	Proto   string
+	Src     netip.Addr
+	SrcPort uint16
+	Dst     netip.Addr
+	DstPort uint16
+	Message *Message
+	Failure string
+	Raw     []byte
+}
+
+// Open creates or opens the DNS history database at cfg.Database, applies
+// goose migrations, and prepares every statement in sql/. cfg.Database
+// must be non-empty. The file is separate from the flow database.
+// Open does not start capture.
+func Open(cfg config.DNS) (*DB, error) {
+	if cfg.Database == "" {
+		return nil, fmt.Errorf("dnshist: database path is empty")
+	}
+	dsn := "file:" + cfg.Database +
+		"?_pragma=journal_mode(WAL)" +
+		"&_pragma=busy_timeout(5000)" +
+		"&_pragma=synchronous(NORMAL)" +
+		"&_pragma=foreign_keys(1)"
+	pool, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	pool.SetMaxOpenConns(4)
+	pool.SetMaxIdleConns(2)
+	if err := applyMigrations(pool); err != nil {
+		pool.Close()
+		return nil, err
+	}
+	prepared, err := prepareAll(pool)
+	if err != nil {
+		pool.Close()
+		return nil, err
+	}
+	ret := cfg.Retention
+	if ret <= 0 {
+		ret = 168 * time.Hour
+	}
+	return &DB{pool: pool, path: cfg.Database, retention: ret, stmts: prepared, pending: map[pairKey]pendingQuery{}}, nil
+}
+
+// Path is the database file Open used.
+func (db *DB) Path() string {
+	if db == nil {
+		return ""
+	}
+	return db.path
+}
+
+// Close closes the prepared statements and the pool. A nil DB is a no-op.
+func (db *DB) Close() error {
+	if db == nil || db.pool == nil {
+		return nil
+	}
+	db.stmts.close()
+	db.stmts = nil
+	return db.pool.Close()
+}
+
+// BeginSession inserts a capture_session row and returns its id.
+func (db *DB) BeginSession(ctx context.Context) (int64, error) {
+	res, err := db.stmts.beginSession.ExecContext(ctx, time.Now().UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return 0, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	db.mu.Lock()
+	db.session = id
+	db.mu.Unlock()
+	return id, nil
+}
+
+// EndSession writes the end time and counters for session id.
+func (db *DB) EndSession(ctx context.Context, id int64, captured, dropped, failures int64) error {
+	_, err := db.stmts.endSession.ExecContext(ctx, time.Now().UTC().Format(time.RFC3339Nano), captured, dropped, failures, id)
+	return err
+}
+
+// Write stores one event. A decoded message becomes dns_message plus questions,
+// records, and A/AAAA address rows. A failure becomes parse_failure.
+// Responses are paired to a recent query with the same DNS id and reversed tuple.
+func (db *DB) Write(ctx context.Context, ev Event) error {
+	db.mu.Lock()
+	session := db.session
+	db.mu.Unlock()
+	if session == 0 {
+		id, err := db.BeginSession(ctx)
+		if err != nil {
+			return err
+		}
+		session = id
+	}
+	if ev.Message == nil {
+		_, err := db.stmts.insertFailure.ExecContext(ctx, session, ev.Time.UTC().Format(time.RFC3339Nano), ev.Iface, ev.Proto, addrText(ev.Src), ev.SrcPort, addrText(ev.Dst), ev.DstPort, ev.Failure, ev.Raw)
+		return err
+	}
+	return db.writeMessage(ctx, session, ev)
+}
+
+func (db *DB) writeMessage(ctx context.Context, session int64, ev Event) error {
+	msg := ev.Message
+	tx, err := db.pool.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var queryID any
+	if msg.Response {
+		if id, ok := db.takePair(ev, msg.ID); ok {
+			queryID = id
+		}
+	}
+	var rcode any
+	if msg.Response {
+		rcode = int(msg.RCode)
+	}
+	var edns, dok any
+	if msg.EDNSUDP != nil {
+		edns = int(*msg.EDNSUDP)
+	}
+	if msg.DNSSECOK != nil {
+		if *msg.DNSSECOK {
+			dok = 1
+		} else {
+			dok = 0
+		}
+	}
+	qr := 0
+	if msg.Response {
+		qr = 1
+	}
+	res, err := tx.StmtContext(ctx, db.stmts.insertMessage).ExecContext(ctx,
+		session, ev.Time.UTC().Format(time.RFC3339Nano), ev.Iface, ev.IPVer, ev.Proto,
+		addrText(ev.Src), ev.SrcPort, addrText(ev.Dst), ev.DstPort,
+		msg.ID, qr, msg.Opcode, rcode, btoi(msg.AA), btoi(msg.TC), btoi(msg.RD), btoi(msg.RA), btoi(msg.AD), btoi(msg.CD),
+		len(msg.Questions), len(msg.Answers), len(msg.Authority), len(msg.Additional),
+		edns, dok, queryID, msg.Payload)
+	if err != nil {
+		return err
+	}
+	mid, err := res.LastInsertId()
+	if err != nil {
+		return err
+	}
+	for _, q := range msg.Questions {
+		if _, err := tx.StmtContext(ctx, db.stmts.insertQuestion).ExecContext(ctx, mid, q.Name, q.Type, TypeName(q.Type), q.Class); err != nil {
+			return err
+		}
+	}
+	if err := db.insertRecords(ctx, tx, mid, "answer", msg.Answers); err != nil {
+		return err
+	}
+	if err := db.insertRecords(ctx, tx, mid, "authority", msg.Authority); err != nil {
+		return err
+	}
+	if err := db.insertRecords(ctx, tx, mid, "additional", msg.Additional); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if !msg.Response {
+		db.remember(ev, msg.ID, mid)
+	}
+	return nil
+}
+
+func (db *DB) insertRecords(ctx context.Context, tx *sql.Tx, mid int64, section string, recs []Record) error {
+	for _, rec := range recs {
+		res, err := tx.StmtContext(ctx, db.stmts.insertRecord).ExecContext(ctx, mid, section, rec.Name, rec.Type, TypeName(rec.Type), rec.Class, rec.TTL, rec.RData)
+		if err != nil {
+			return err
+		}
+		if !rec.Addr.IsValid() {
+			continue
+		}
+		rid, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		family := 6
+		blob := rec.Addr.AsSlice()
+		if rec.Addr.Is4() {
+			family = 4
+		}
+		if _, err := tx.StmtContext(ctx, db.stmts.insertAddr).ExecContext(ctx, rid, mid, section, rec.Name, rec.Type, family, rec.Addr.String(), blob, rec.TTL); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (db *DB) remember(ev Event, dnsID uint16, id int64) {
+	key := pairKey{id: dnsID, proto: ev.Proto}
+	if ev.DstPort == 53 {
+		key.client, key.clientPort = addrText(ev.Src), ev.SrcPort
+		key.server, key.servPort = addrText(ev.Dst), ev.DstPort
+	} else {
+		key.client, key.clientPort = addrText(ev.Dst), ev.DstPort
+		key.server, key.servPort = addrText(ev.Src), ev.SrcPort
+	}
+	db.mu.Lock()
+	db.pending[key] = pendingQuery{id: id, at: ev.Time}
+	db.mu.Unlock()
+}
+
+func (db *DB) takePair(ev Event, dnsID uint16) (int64, bool) {
+	key := pairKey{id: dnsID, proto: ev.Proto}
+	if ev.SrcPort == 53 {
+		key.client, key.clientPort = addrText(ev.Dst), ev.DstPort
+		key.server, key.servPort = addrText(ev.Src), ev.SrcPort
+	} else {
+		key.client, key.clientPort = addrText(ev.Src), ev.SrcPort
+		key.server, key.servPort = addrText(ev.Dst), ev.DstPort
+	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	p, ok := db.pending[key]
+	if !ok {
+		return 0, false
+	}
+	delete(db.pending, key)
+	if ev.Time.Sub(p.at) > 5*time.Second && p.at.Sub(ev.Time) > 5*time.Second {
+		return 0, false
+	}
+	return p.id, true
+}
+
+// Sweep deletes messages older than the retention horizon. Questions, records,
+// and address rows cascade. Parse failures older than the same horizon are deleted.
+func (db *DB) Sweep(ctx context.Context, now time.Time) error {
+	cut := now.UTC().Add(-db.retention).Format(time.RFC3339Nano)
+	if _, err := db.stmts.deleteMessagesBefore.ExecContext(ctx, cut); err != nil {
+		return err
+	}
+	_, err := db.stmts.deleteFailuresBefore.ExecContext(ctx, cut)
+	return err
+}
+
+// RunSweeper deletes expired DNS rows until ctx is canceled.
+func (db *DB) RunSweeper(ctx context.Context) {
+	t := time.NewTicker(time.Minute)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-t.C:
+			_ = db.Sweep(ctx, now)
+		}
+	}
+}
+
+func addrText(a netip.Addr) string {
+	if !a.IsValid() {
+		return ""
+	}
+	return a.String()
+}
+
+func btoi(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}

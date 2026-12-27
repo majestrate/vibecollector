@@ -29,7 +29,8 @@ var (
 
 	// ErrBadConfig means a duration is invalid, including a non-string value,
 	// a negative duration, db.raw_retention is under 1 minute,
-	// db.rollup_retention is under 1 hour, a queue depth is under 1,
+	// db.rollup_retention is under 1 hour, db.vacuum_interval is longer
+	// than zero and under 1 minute, a queue depth is under 1,
 	// including an explicit zero, log.level is not debug, info, warn, or
 	// error, http.listen is not host:port, http.public_host is not a host,
 	// host:port, or absolute http(s) URL, or http.api_prefix is not an absolute path.
@@ -62,10 +63,20 @@ type Config struct {
 	HTTP          HTTP     `toml:"http"`
 	OAuth2        OAuth2   `toml:"oauth2"`
 	DB            DB       `toml:"db"`
+	DNS           DNS      `toml:"dns"`
 	Enrich        Enrich   `toml:"enrich"`
 	Log           Log      `toml:"log"`
 	LooseFileMode bool     `toml:"-"`
 	ReservedSeen  []string `toml:"-"`
+}
+
+// DNS is the separate DNS history database and its retention.
+// Database empty leaves capture off and the DNS REST routes not_configured.
+// A set path is a filesystem file, not db.path. Retention is how long
+// captured messages stay. Load does not open the file.
+type DNS struct {
+	Database  string        `toml:"database"`
+	Retention time.Duration `toml:"retention"`
 }
 
 // UDP is the socket and the queue depths. Listen is host:port.
@@ -125,6 +136,10 @@ type OAuth2 struct {
 
 // DB is the SQLite file and the writer batch. BusyTimeout is also the DSN
 // busy_timeout. RawRetention and RollupRetention are the sweeper horizons.
+// VacuumOnStart runs VACUUM once after the file is opened and before the
+// process listens. VacuumInterval runs VACUUM on that period while the
+// process is up. Zero leaves the timer off. The two settings are independent.
+// A positive interval shorter than one minute is ErrBadConfig.
 type DB struct {
 	Path            string        `toml:"path"`
 	BusyTimeout     time.Duration `toml:"busy_timeout"`
@@ -132,6 +147,8 @@ type DB struct {
 	BatchInterval   time.Duration `toml:"batch_interval"`
 	RawRetention    time.Duration `toml:"raw_retention"`
 	RollupRetention time.Duration `toml:"rollup_retention"`
+	VacuumOnStart   bool          `toml:"vacuum_on_start"`
+	VacuumInterval  time.Duration `toml:"vacuum_interval"`
 }
 
 // Enrich is the cache policy. The three TTL fields apply to not_configured,
@@ -315,10 +332,12 @@ var durationKeys = map[string]struct{}{
 	"db.batch_interval":         {},
 	"db.raw_retention":          {},
 	"db.rollup_retention":       {},
+	"db.vacuum_interval":        {},
 	"enrich.geoip_ttl":          {},
 	"enrich.asn_ttl":            {},
 	"enrich.reputation_ttl":     {},
 	"enrich.lookup_timeout":     {},
+	"dns.retention":             {},
 }
 
 // queueKeys are channel depths. An explicit integer 0 is ErrBadConfig.
@@ -570,6 +589,9 @@ func applyDefaults(c *Config) {
 	if c.Log.Level == "" {
 		c.Log.Level = "info"
 	}
+	if c.DNS.Retention == 0 {
+		c.DNS.Retention = 168 * time.Hour
+	}
 	if c.OAuth2.TokenTTL == 0 {
 		c.OAuth2.TokenTTL = time.Hour
 	}
@@ -760,10 +782,12 @@ func validate(c *Config) error {
 		{"db.batch_interval", c.DB.BatchInterval, 0},
 		{"db.raw_retention", c.DB.RawRetention, time.Minute},
 		{"db.rollup_retention", c.DB.RollupRetention, time.Hour},
+		{"db.vacuum_interval", c.DB.VacuumInterval, 0},
 		{"enrich.geoip_ttl", c.Enrich.GeoIPTTL, 0},
 		{"enrich.asn_ttl", c.Enrich.ASNTTL, 0},
 		{"enrich.reputation_ttl", c.Enrich.ReputationTTL, 0},
 		{"enrich.lookup_timeout", c.Enrich.LookupTimeout, 0},
+		{"dns.retention", c.DNS.Retention, time.Hour},
 	}
 	for _, f := range fields {
 		if f.d < 0 {
@@ -772,6 +796,9 @@ func validate(c *Config) error {
 		if f.min > 0 && f.d < f.min {
 			return fmt.Errorf("%w: %s: shorter than %s", ErrBadConfig, f.name, f.min)
 		}
+	}
+	if c.DB.VacuumInterval > 0 && c.DB.VacuumInterval < time.Minute {
+		return fmt.Errorf("%w: db.vacuum_interval: shorter than %s", ErrBadConfig, time.Minute)
 	}
 	if c.UDP.DatagramQueue < 1 {
 		return fmt.Errorf("%w: udp.datagram_queue", ErrBadConfig)
@@ -801,6 +828,12 @@ func validate(c *Config) error {
 	}
 	if strings.ContainsAny(c.Enrich.ASNDatabase, "\x00\r\n") {
 		return fmt.Errorf("%w: enrich.asn_database", ErrBadConfig)
+	}
+	if strings.ContainsAny(c.DNS.Database, "\x00\r\n") {
+		return fmt.Errorf("%w: dns.database", ErrBadConfig)
+	}
+	if c.DNS.Retention < time.Hour {
+		return fmt.Errorf("%w: dns.retention: shorter than %s", ErrBadConfig, time.Hour)
 	}
 	return nil
 }

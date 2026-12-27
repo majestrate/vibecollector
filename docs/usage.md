@@ -51,6 +51,8 @@ Configuration changes require daemon restart (for now):
 
 Use an oauth credential you created to authorize yourself access to it.
 
+DNS history is off until `dns.database` names a SQLite file. That file is separate from `db.path`. With the path set, the daemon captures UDP and TCP port 53 on every up interface and stores each query and response. Capture needs permission to open packet sockets. The packaged unit grants `CAP_NET_RAW` and `CAP_NET_ADMIN` for that. A `make install` binary gets the same capabilities from `$(SUDO) setcap`. `SUDO` defaults to `sudo`. The history routes are `GET /api/v1/dns/messages`, `/dns/messages/{id}`, `/dns/names`, `/dns/names/{name}`, `/dns/clients`, `/dns/sessions`, `/dns/failures`, and `/dns/addrs?cidr=`. They use the same bearer token as the other REST routes. `GET /api/v1/dns/addrs?cidr=192.0.2.0/24` returns A records in that prefix. An IPv6 prefix returns AAAA records. The DNS page in the web UI reads those routes for the shared time range.
+
 ### Manual setup
 
 <span id="manual-setup-cite" />
@@ -59,7 +61,7 @@ Run a fresh build:
 
     $ make clean compile
 
-Then install and set it up:
+Then install and set it up. `make install` runs `$(SUDO) setcap` on the installed `vibecollector` binary and grants `cap_net_raw` and `cap_net_admin` so DNS capture can open packet sockets. `SUDO` defaults to `sudo` and can be overridden. An empty `SUDO` runs `setcap` directly. That step needs permission to set file capabilities.
 
     $ PREFIX=$HOME/.local/share/vibecollector make install
     $ cd $HOME/.local/share/vibecollector

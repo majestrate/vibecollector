@@ -1,3 +1,4 @@
+-- +goose Up
 -- Per-client additions to the host protocol and service tables.
 -- A row is a name, a number or port, a protocol token, and aliases.
 -- It is not a filesystem path, and no path is a column.
@@ -37,3 +38,6 @@ CREATE TABLE client_service (
   ),
   PRIMARY KEY (client_id, name, protocol)
 );
+
+-- +goose Down
+-- Forward-only. Restore a backup taken before this version.

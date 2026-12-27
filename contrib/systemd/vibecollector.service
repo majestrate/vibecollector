@@ -5,6 +5,9 @@ Wants=network-online.target
 
 [Service]
 User=_vibecollector
+# DNS capture opens AF_PACKET sockets and requests promiscuous mode.
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
 # Refresh the local IPtoASN database into the XDG cache. A failed download does not stop the collector.
 ExecStartPre=-/usr/bin/vibecollector-ext-resource-fetch
 ExecStart=/usr/bin/vibecollector

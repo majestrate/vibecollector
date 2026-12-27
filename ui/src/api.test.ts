@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
-import { LoginFailed, parseJSON, prefixFromSpec } from "./api";
+import { LoginFailed, parseJSON, prefixFromSpec, rangeSearch } from "./api";
 import type { Filters } from "./filters";
 import { fetchGeo, FilterOutsideRaw, QueryTimeout } from "./geo/fetch";
 import { dropSession } from "./auth";
@@ -173,6 +173,16 @@ test("401 surfaces a login redirect that did not start", async () => {
   vi.stubGlobal("fetch", vi.fn(async () => Response.json({ error: "unauthorized" }, { status: 401 })));
   await expect(fetchGeo(filters)).rejects.toBeInstanceOf(LoginFailed);
   await expect(fetchGeo(filters)).rejects.toMatchObject({ message: "storage blocked" });
+});
+
+test("range search omits flow filters", () => {
+  const q = rangeSearch(filters);
+  expect(q.get("start")).toBe(filters.start);
+  expect(q.get("end")).toBe(filters.end);
+  expect(q.get("tz")).toBe(filters.tz);
+  expect(q.get("proto")).toBeNull();
+  expect(q.get("src")).toBeNull();
+  expect([...q.keys()].sort()).toEqual(["end", "start", "tz"]);
 });
 
 test("prefix comes from the nine data paths", () => {

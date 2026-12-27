@@ -1,0 +1,229 @@
+package dnshist
+
+import (
+	"context"
+	"database/sql"
+	"net/netip"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/majestrate/vibecollector/internal/config"
+	_ "modernc.org/sqlite"
+)
+
+func TestStoreQueryAndCIDR(t *testing.T) {
+	db, err := Open(config.DNS{Database: filepath.Join(t.TempDir(), "dns.db"), Retention: 168 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	if _, err := db.BeginSession(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 27, 14, 18, 0, 0, time.UTC)
+	qmsg, err := Parse(encodeQuery(7, "example.com", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rmsg, err := Parse(encodeResponse(7, "example.com", 1, netip.MustParseAddr("192.0.2.10")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	aaaa, err := Parse(encodeResponse(8, "example.com", 28, netip.MustParseAddr("2001:db8::10")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := netip.MustParseAddr("127.0.0.1")
+	server := netip.MustParseAddr("127.0.0.53")
+	if err := db.Write(ctx, Event{Time: now, Iface: "lo", IPVer: 4, Proto: "udp", Src: client, SrcPort: 54321, Dst: server, DstPort: 53, Message: &qmsg}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(ctx, Event{Time: now.Add(time.Millisecond), Iface: "lo", IPVer: 4, Proto: "udp", Src: server, SrcPort: 53, Dst: client, DstPort: 54321, Message: &rmsg}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(ctx, Event{Time: now.Add(2 * time.Millisecond), Iface: "lo", IPVer: 4, Proto: "udp", Src: server, SrcPort: 53, Dst: client, DstPort: 54321, Message: &aaaa}); err != nil {
+		t.Fatal(err)
+	}
+	q, err := NewQuery(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rg := Range{Start: now.Add(-time.Minute), End: now.Add(time.Minute), TZ: "UTC"}
+	rows, err := q.Messages(ctx, MessageFilter{Range: rg, Name: "example.com", Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("messages %d", len(rows))
+	}
+	var paired bool
+	for _, row := range rows {
+		if row.QR == "response" && row.QueryMessageID != nil {
+			paired = true
+		}
+	}
+	if !paired {
+		t.Fatal("response was not paired")
+	}
+	addrs, err := q.Addrs(ctx, AddrFilter{Range: rg, Prefix: netip.MustParsePrefix("192.0.2.0/24"), Section: "answer", Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(addrs) != 1 || addrs[0].Addr != "192.0.2.10" || addrs[0].RType != "A" {
+		t.Fatalf("%+v", addrs)
+	}
+	v6, err := q.Addrs(ctx, AddrFilter{Range: rg, Prefix: netip.MustParsePrefix("2001:db8::/32"), Section: "answer", Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(v6) != 1 || v6[0].Addr != "2001:db8::10" {
+		t.Fatalf("%+v", v6)
+	}
+}
+
+func TestDecodeUDPFrame(t *testing.T) {
+	dns := encodeQuery(9, "example.com", 1)
+	pkt := ipv4UDP(netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.53"), 40000, 53, dns)
+	evs := NewDecoder().Decode(time.Now().UTC(), "lo", etherIPv4, pkt)
+	if len(evs) != 1 || evs[0].Message == nil || evs[0].Message.Questions[0].Name != "example.com." {
+		t.Fatalf("%+v", evs)
+	}
+}
+
+func TestOpenAdoptsLegacySchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy-dns.db")
+	pool, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(`CREATE TABLE IF NOT EXISTS capture_session (
+		id INTEGER PRIMARY KEY,
+		started_at TEXT NOT NULL,
+		ended_at TEXT,
+		filter TEXT NOT NULL DEFAULT 'port 53',
+		snaplen INTEGER NOT NULL DEFAULT 0,
+		packets_captured INTEGER NOT NULL DEFAULT 0,
+		packets_dropped INTEGER NOT NULL DEFAULT 0,
+		parse_failures INTEGER NOT NULL DEFAULT 0
+	);
+	CREATE TABLE IF NOT EXISTS dns_message (
+		id INTEGER PRIMARY KEY,
+		session_id INTEGER NOT NULL REFERENCES capture_session(id),
+		ts TEXT NOT NULL,
+		iface TEXT NOT NULL,
+		ip_version INTEGER NOT NULL,
+		proto TEXT NOT NULL,
+		src_addr TEXT NOT NULL,
+		src_port INTEGER NOT NULL,
+		dst_addr TEXT NOT NULL,
+		dst_port INTEGER NOT NULL,
+		dns_id INTEGER NOT NULL,
+		qr INTEGER NOT NULL,
+		opcode INTEGER NOT NULL,
+		rcode INTEGER,
+		aa INTEGER NOT NULL DEFAULT 0,
+		tc INTEGER NOT NULL DEFAULT 0,
+		rd INTEGER NOT NULL DEFAULT 0,
+		ra INTEGER NOT NULL DEFAULT 0,
+		ad INTEGER NOT NULL DEFAULT 0,
+		cd INTEGER NOT NULL DEFAULT 0,
+		qdcount INTEGER NOT NULL,
+		ancount INTEGER NOT NULL,
+		nscount INTEGER NOT NULL,
+		arcount INTEGER NOT NULL,
+		edns_udp_size INTEGER,
+		dnssec_ok INTEGER,
+		query_message_id INTEGER REFERENCES dns_message(id),
+		payload BLOB
+	);
+	CREATE TABLE IF NOT EXISTS dns_question (
+		id INTEGER PRIMARY KEY,
+		message_id INTEGER NOT NULL REFERENCES dns_message(id) ON DELETE CASCADE,
+		name TEXT NOT NULL,
+		qtype INTEGER NOT NULL,
+		qtype_name TEXT NOT NULL,
+		qclass INTEGER NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS dns_record (
+		id INTEGER PRIMARY KEY,
+		message_id INTEGER NOT NULL REFERENCES dns_message(id) ON DELETE CASCADE,
+		section TEXT NOT NULL,
+		name TEXT NOT NULL,
+		rtype INTEGER NOT NULL,
+		rtype_name TEXT NOT NULL,
+		rclass INTEGER NOT NULL,
+		ttl INTEGER NOT NULL,
+		rdata TEXT NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS dns_addr (
+		id INTEGER PRIMARY KEY,
+		record_id INTEGER NOT NULL UNIQUE REFERENCES dns_record(id) ON DELETE CASCADE,
+		message_id INTEGER NOT NULL REFERENCES dns_message(id) ON DELETE CASCADE,
+		section TEXT NOT NULL,
+		name TEXT NOT NULL,
+		rtype INTEGER NOT NULL,
+		family INTEGER NOT NULL,
+		addr TEXT NOT NULL,
+		addr_blob BLOB NOT NULL,
+		ttl INTEGER NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS parse_failure (
+		id INTEGER PRIMARY KEY,
+		session_id INTEGER NOT NULL REFERENCES capture_session(id),
+		ts TEXT NOT NULL,
+		iface TEXT NOT NULL,
+		proto TEXT,
+		src_addr TEXT,
+		src_port INTEGER,
+		dst_addr TEXT,
+		dst_port INTEGER,
+		reason TEXT NOT NULL,
+		payload BLOB
+	);`); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := Open(config.DNS{Database: path, Retention: 168 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var version int64
+	if err := db.pool.QueryRow(`SELECT max(version_id) FROM goose_db_version WHERE is_applied = 1`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != 1 {
+		t.Fatalf("goose version = %d, want 1", version)
+	}
+	if _, err := db.BeginSession(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func ipv4UDP(src, dst netip.Addr, sport, dport uint16, payload []byte) []byte {
+	udp := make([]byte, 8+len(payload))
+	udp[0] = byte(sport >> 8)
+	udp[1] = byte(sport)
+	udp[2] = byte(dport >> 8)
+	udp[3] = byte(dport)
+	ulen := 8 + len(payload)
+	udp[4] = byte(ulen >> 8)
+	udp[5] = byte(ulen)
+	copy(udp[8:], payload)
+	ip := make([]byte, 20+len(udp))
+	ip[0] = 0x45
+	total := 20 + len(udp)
+	ip[2] = byte(total >> 8)
+	ip[3] = byte(total)
+	ip[8] = 64
+	ip[9] = 17
+	copy(ip[12:16], src.AsSlice())
+	copy(ip[16:20], dst.AsSlice())
+	copy(ip[20:], udp)
+	return ip
+}

@@ -42,10 +42,7 @@ func (db *DB) CreateClientProtocol(ctx context.Context, clientID string, p netdb
 	if err != nil {
 		return err
 	}
-	return db.insertNet(ctx, `
-		INSERT INTO client_protocol (client_id, name, number, aliases)
-		VALUES (?, ?, ?, ?)`,
-		ErrNetExists, clientID, p.Name, p.Number, aliases)
+	return db.insertNet(ctx, db.stmts.insertClientProtocol, ErrNetExists, clientID, p.Name, p.Number, aliases)
 }
 
 // UpdateClientProtocol replaces the number and aliases of an existing row.
@@ -63,10 +60,7 @@ func (db *DB) UpdateClientProtocol(ctx context.Context, clientID string, p netdb
 	if err != nil {
 		return err
 	}
-	res, err := db.pool.ExecContext(ctx, `
-		UPDATE client_protocol SET number = ?, aliases = ?
-		WHERE client_id = ? AND name = ?`,
-		p.Number, aliases, clientID, p.Name)
+	res, err := db.stmtExec(ctx, db.stmts.updateClientProtocol, p.Number, aliases, clientID, p.Name)
 	if err != nil {
 		return err
 	}
@@ -80,8 +74,7 @@ func (db *DB) DeleteClientProtocol(ctx context.Context, clientID, name string) e
 	if db == nil {
 		return fmt.Errorf("%w: db", ErrNilDep)
 	}
-	res, err := db.pool.ExecContext(ctx, `
-		DELETE FROM client_protocol WHERE client_id = ? AND name = ?`, clientID, name)
+	res, err := db.stmtExec(ctx, db.stmts.deleteClientProtocol, clientID, name)
 	if err != nil {
 		return err
 	}
@@ -97,9 +90,7 @@ func (db *DB) GetClientProtocol(ctx context.Context, clientID, name string) (net
 	}
 	var number int
 	var aliases string
-	err := db.pool.QueryRowContext(ctx, `
-		SELECT number, aliases FROM client_protocol
-		WHERE client_id = ? AND name = ?`, clientID, name).Scan(&number, &aliases)
+	err := db.stmtQueryRow(ctx, db.stmts.getClientProtocol, clientID, name).Scan(&number, &aliases)
 	if errors.Is(err, sql.ErrNoRows) {
 		return netdb.Protocol{}, ErrNetAbsent
 	}
@@ -120,9 +111,7 @@ func (db *DB) ListClientProtocols(ctx context.Context, clientID string) ([]netdb
 	if db == nil {
 		return nil, fmt.Errorf("%w: db", ErrNilDep)
 	}
-	rows, err := db.pool.QueryContext(ctx, `
-		SELECT name, number, aliases FROM client_protocol
-		WHERE client_id = ? ORDER BY name`, clientID)
+	rows, err := db.stmtQuery(ctx, db.stmts.listClientProtocols, clientID)
 	if err != nil {
 		return nil, err
 	}
@@ -163,10 +152,7 @@ func (db *DB) CreateClientService(ctx context.Context, clientID string, svc netd
 	if err != nil {
 		return err
 	}
-	return db.insertNet(ctx, `
-		INSERT INTO client_service (client_id, name, port, protocol, aliases)
-		VALUES (?, ?, ?, ?, ?)`,
-		ErrNetExists, clientID, svc.Name, svc.Port, svc.Protocol, aliases)
+	return db.insertNet(ctx, db.stmts.insertClientService, ErrNetExists, clientID, svc.Name, svc.Port, svc.Protocol, aliases)
 }
 
 // UpdateClientService replaces the port and aliases of an existing row.
@@ -184,10 +170,7 @@ func (db *DB) UpdateClientService(ctx context.Context, clientID string, svc netd
 	if err != nil {
 		return err
 	}
-	res, err := db.pool.ExecContext(ctx, `
-		UPDATE client_service SET port = ?, aliases = ?
-		WHERE client_id = ? AND name = ? AND protocol = ?`,
-		svc.Port, aliases, clientID, svc.Name, svc.Protocol)
+	res, err := db.stmtExec(ctx, db.stmts.updateClientService, svc.Port, aliases, clientID, svc.Name, svc.Protocol)
 	if err != nil {
 		return err
 	}
@@ -201,9 +184,7 @@ func (db *DB) DeleteClientService(ctx context.Context, clientID, name, protocol 
 	if db == nil {
 		return fmt.Errorf("%w: db", ErrNilDep)
 	}
-	res, err := db.pool.ExecContext(ctx, `
-		DELETE FROM client_service
-		WHERE client_id = ? AND name = ? AND protocol = ?`, clientID, name, protocol)
+	res, err := db.stmtExec(ctx, db.stmts.deleteClientService, clientID, name, protocol)
 	if err != nil {
 		return err
 	}
@@ -219,10 +200,7 @@ func (db *DB) GetClientService(ctx context.Context, clientID, name, protocol str
 	}
 	var port int
 	var aliases string
-	err := db.pool.QueryRowContext(ctx, `
-		SELECT port, aliases FROM client_service
-		WHERE client_id = ? AND name = ? AND protocol = ?`,
-		clientID, name, protocol).Scan(&port, &aliases)
+	err := db.stmtQueryRow(ctx, db.stmts.getClientService, clientID, name, protocol).Scan(&port, &aliases)
 	if errors.Is(err, sql.ErrNoRows) {
 		return netdb.Service{}, ErrNetAbsent
 	}
@@ -243,9 +221,7 @@ func (db *DB) ListClientServices(ctx context.Context, clientID string) ([]netdb.
 	if db == nil {
 		return nil, fmt.Errorf("%w: db", ErrNilDep)
 	}
-	rows, err := db.pool.QueryContext(ctx, `
-		SELECT name, port, protocol, aliases FROM client_service
-		WHERE client_id = ? ORDER BY name, protocol`, clientID)
+	rows, err := db.stmtQuery(ctx, db.stmts.listClientServices, clientID)
 	if err != nil {
 		return nil, err
 	}
@@ -283,8 +259,8 @@ func (db *DB) readyClient(ctx context.Context, clientID string) error {
 	return nil
 }
 
-func (db *DB) insertNet(ctx context.Context, query string, conflict error, args ...any) error {
-	_, err := db.pool.ExecContext(ctx, query, args...)
+func (db *DB) insertNet(ctx context.Context, stmt *sql.Stmt, conflict error, args ...any) error {
+	_, err := db.stmtExec(ctx, stmt, args...)
 	if err == nil {
 		return nil
 	}
