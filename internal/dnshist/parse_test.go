@@ -1,7 +1,9 @@
 package dnshist
 
 import (
+	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"net/netip"
 	"testing"
 )
@@ -42,6 +44,70 @@ func TestParseShort(t *testing.T) {
 	}
 }
 
+func TestParseDS(t *testing.T) {
+	digest, err := hex.DecodeString("2bb183af5f22588179a53b0a98631fad1a292118")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := make([]byte, 4+len(digest))
+	binary.BigEndian.PutUint16(raw[0:2], 60485)
+	raw[2] = 5
+	raw[3] = 1
+	copy(raw[4:], digest)
+	msg, err := Parse(encodeRDataResponse(1, "dskey.example.com", 43, raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.Answers) != 1 || msg.Answers[0].Type != 43 {
+		t.Fatalf("%+v", msg.Answers)
+	}
+	want := "60485 5 1 2bb183af5f22588179a53b0a98631fad1a292118"
+	if msg.Answers[0].RData != want {
+		t.Fatalf("rdata %q", msg.Answers[0].RData)
+	}
+	if TypeName(43) != "DS" {
+		t.Fatal(TypeName(43))
+	}
+	if n, ok := ParseType("DS"); !ok || n != 43 {
+		t.Fatal(n, ok)
+	}
+}
+
+func TestParseDNSKEY(t *testing.T) {
+	key := []byte{0x01, 0x02, 0x03, 0x04, 0x05}
+	raw := make([]byte, 4+len(key))
+	binary.BigEndian.PutUint16(raw[0:2], 256)
+	raw[2] = 3
+	raw[3] = 5
+	copy(raw[4:], key)
+	msg, err := Parse(encodeRDataResponse(1, "example.com", 48, raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.Answers) != 1 || msg.Answers[0].Type != 48 {
+		t.Fatalf("%+v", msg.Answers)
+	}
+	want := "256 3 5 " + base64.StdEncoding.EncodeToString(key)
+	if msg.Answers[0].RData != want {
+		t.Fatalf("rdata %q", msg.Answers[0].RData)
+	}
+	if TypeName(48) != "DNSKEY" {
+		t.Fatal(TypeName(48))
+	}
+	if n, ok := ParseType("dnskey"); !ok || n != 48 {
+		t.Fatal(n, ok)
+	}
+}
+
+func TestParseDSAndDNSKEYShort(t *testing.T) {
+	if _, err := Parse(encodeRDataResponse(1, "example.com", 43, []byte{1, 2, 3, 4})); err == nil {
+		t.Fatal("short DS")
+	}
+	if _, err := Parse(encodeRDataResponse(1, "example.com", 48, []byte{1, 2, 3, 4})); err == nil {
+		t.Fatal("short DNSKEY")
+	}
+}
+
 func encodeQuery(id uint16, name string, qtype uint16) []byte {
 	var b []byte
 	hdr := make([]byte, 12)
@@ -66,6 +132,20 @@ func encodeResponse(id uint16, name string, qtype uint16, addr netip.Addr) []byt
 	binary.BigEndian.PutUint16(rec[2:4], 1)
 	binary.BigEndian.PutUint32(rec[4:8], 300)
 	raw := addr.AsSlice()
+	binary.BigEndian.PutUint16(rec[8:10], uint16(len(raw)))
+	b = append(b, rec...)
+	return append(b, raw...)
+}
+
+func encodeRDataResponse(id uint16, name string, qtype uint16, raw []byte) []byte {
+	b := encodeQuery(id, name, qtype)
+	binary.BigEndian.PutUint16(b[2:4], 0x8180)
+	binary.BigEndian.PutUint16(b[6:8], 1)
+	b = append(b, 0xc0, 0x0c)
+	rec := make([]byte, 10)
+	binary.BigEndian.PutUint16(rec[0:2], qtype)
+	binary.BigEndian.PutUint16(rec[2:4], 1)
+	binary.BigEndian.PutUint32(rec[4:8], 300)
 	binary.BigEndian.PutUint16(rec[8:10], uint16(len(raw)))
 	b = append(b, rec...)
 	return append(b, raw...)

@@ -3,6 +3,7 @@
 package dnshist
 
 import (
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -261,6 +262,16 @@ func formatRData(payload []byte, start, end int, typ uint16) (string, netip.Addr
 			i += n
 		}
 		return strings.Join(parts, " "), netip.Addr{}, nil
+	case 43:
+		if len(raw) < 5 {
+			return "", netip.Addr{}, fmt.Errorf("%w: DS length", ErrBadDNS)
+		}
+		return fmt.Sprintf("%d %d %d %s", binary.BigEndian.Uint16(raw[0:2]), raw[2], raw[3], hex.EncodeToString(raw[4:])), netip.Addr{}, nil
+	case 48:
+		if len(raw) < 5 {
+			return "", netip.Addr{}, fmt.Errorf("%w: DNSKEY length", ErrBadDNS)
+		}
+		return fmt.Sprintf("%d %d %d %s", binary.BigEndian.Uint16(raw[0:2]), raw[2], raw[3], base64.StdEncoding.EncodeToString(raw[4:])), netip.Addr{}, nil
 	default:
 		return hex.EncodeToString(raw), netip.Addr{}, nil
 	}
@@ -289,6 +300,10 @@ func TypeName(t uint16) string {
 		return "SRV"
 	case 41:
 		return "OPT"
+	case 43:
+		return "DS"
+	case 48:
+		return "DNSKEY"
 	case 64:
 		return "SVCB"
 	case 65:
@@ -323,6 +338,10 @@ func ParseType(text string) (uint16, bool) {
 		return 28, true
 	case "SRV":
 		return 33, true
+	case "DS":
+		return 43, true
+	case "DNSKEY":
+		return 48, true
 	case "HTTPS":
 		return 65, true
 	case "SVCB":
