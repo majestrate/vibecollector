@@ -3169,7 +3169,7 @@ The shared token is not a user identity. Anyone who has it sees every flow. That
 
 ## Observability
 
-Structured logs via `log/slog`, JSON to stdout. Levels: info for startup, listen addresses, migration version, provider stub status, template redefine, idle expiry, disk shed, and write failure; warn for `SO_RCVBUF` shortfalls and loose file modes; error for migration failure and fatal socket errors. Debug may include template IDs and set IDs. Logs do not include flow addresses at info. There is no per-flow log line. Identical template retransmissions are not logged.
+Structured logs via `log/slog`, JSON to stdout. Levels: info for startup, the package version, listen addresses, migration version, provider stub status, template redefine, idle expiry, disk shed, and write failure; warn for `SO_RCVBUF` shortfalls and loose file modes; error for migration failure and fatal socket errors. Debug may include template IDs and set IDs. Logs do not include flow addresses at info. There is no per-flow log line. Identical template retransmissions are not logged. The daemon logs `vibecollector` with `version` set to `internal/version.Version` at info after the logger is configured.
 
 Counters are process-lifetime atomics, not reset on scrape. The UI health strip polls `/api/v1/stats` and `/api/v1/exporters`. There is no paging. Alerting is a non-goal; an operator who wants alerts can scrape the JSON from localhost.
 

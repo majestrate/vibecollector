@@ -31,6 +31,7 @@ import (
 	"github.com/majestrate/vibecollector/internal/sequence"
 	"github.com/majestrate/vibecollector/internal/store"
 	"github.com/majestrate/vibecollector/internal/template"
+	"github.com/majestrate/vibecollector/internal/version"
 	"github.com/majestrate/vibecollector/ui"
 )
 
@@ -60,6 +61,7 @@ func main() {
 		level = slog.LevelInfo
 	}
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: level})))
+	logVersion()
 	for _, name := range cfg.ReservedSeen {
 		slog.Info("enrich." + name + ": reserved table, ignored")
 	}
@@ -69,6 +71,12 @@ func main() {
 	}
 
 	os.Exit(run(cfg))
+}
+
+// logVersion writes the package version at info.
+// The number is internal/version.Version, the same value cmd/build puts on the packages.
+func logVersion() {
+	slog.Info("vibecollector", "version", version.Version)
 }
 
 func run(cfg *config.Config) int {
