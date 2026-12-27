@@ -106,6 +106,64 @@ func TestStoreQueryAndCIDR(t *testing.T) {
 	}
 }
 
+func TestQueryNamesUseTypeNumber(t *testing.T) {
+	db, err := Open(config.DNS{Database: filepath.Join(t.TempDir(), "dns.db"), Retention: 168 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	if _, err := db.BeginSession(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 27, 18, 37, 0, 0, time.UTC)
+	msg, err := Parse(encodeQuery(11, "cursor.sh", 43))
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := netip.MustParseAddr("127.0.0.1")
+	server := netip.MustParseAddr("127.0.0.53")
+	if err := db.Write(ctx, Event{Time: now, Iface: "lo", IPVer: 4, Proto: "udp", Src: client, SrcPort: 54321, Dst: server, DstPort: 53, Message: &msg}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.pool.ExecContext(ctx, `UPDATE dns_question SET qtype_name = '43'`); err != nil {
+		t.Fatal(err)
+	}
+	q, err := NewQuery(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rg := Range{Start: now.Add(-time.Minute), End: now.Add(time.Minute), TZ: "UTC"}
+	names, err := q.Names(ctx, rg, nil, "", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(names) != 1 || names[0].Name != "cursor.sh." || names[0].QType != "DS" {
+		t.Fatalf("%+v", names)
+	}
+	page, err := q.Messages(ctx, MessageFilter{Range: rg, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Messages) != 1 || page.Messages[0].QType != "DS" {
+		t.Fatalf("%+v", page.Messages)
+	}
+	detail, ok, err := q.Message(ctx, page.Messages[0].ID, false)
+	if err != nil || !ok {
+		t.Fatal(err, ok)
+	}
+	if len(detail.Questions) != 1 || detail.Questions[0].QType != "DS" {
+		t.Fatalf("%+v", detail.Questions)
+	}
+	hist, err := q.NameHistory(ctx, rg, "cursor.sh", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hist) != 1 || hist[0].QType != "DS" {
+		t.Fatalf("%+v", hist)
+	}
+}
+
 func TestDecodeUDPFrame(t *testing.T) {
 	dns := encodeQuery(9, "example.com", 1)
 	pkt := ipv4UDP(netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.53"), 40000, 53, dns)

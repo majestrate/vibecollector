@@ -97,6 +97,12 @@ func TestParseDNSKEY(t *testing.T) {
 	if n, ok := ParseType("dnskey"); !ok || n != 48 {
 		t.Fatal(n, ok)
 	}
+	if TypeName(46) != "RRSIG" || TypeName(47) != "NSEC" || TypeName(50) != "NSEC3" {
+		t.Fatal(TypeName(46), TypeName(47), TypeName(50))
+	}
+	if n, ok := ParseType("RRSIG"); !ok || n != 46 {
+		t.Fatal(n, ok)
+	}
 }
 
 func TestParseDSAndDNSKEYShort(t *testing.T) {

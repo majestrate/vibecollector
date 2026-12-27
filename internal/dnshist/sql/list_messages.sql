@@ -1,6 +1,6 @@
 SELECT m.id, m.ts, m.iface, m.proto, m.src_addr, m.src_port, m.dst_addr, m.dst_port, m.dns_id, m.qr, m.rcode, m.query_message_id,
   COALESCE((SELECT name FROM dns_question WHERE message_id = m.id ORDER BY id LIMIT 1), ''),
-  COALESCE((SELECT qtype_name FROM dns_question WHERE message_id = m.id ORDER BY id LIMIT 1), '')
+  (SELECT qtype FROM dns_question WHERE message_id = m.id ORDER BY id LIMIT 1)
 FROM dns_message m
 WHERE m.ts >= ? AND m.ts < ?
   AND (? = 0 OR m.id < ?)

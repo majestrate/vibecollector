@@ -356,9 +356,11 @@ func (q *Query) Messages(ctx context.Context, f MessageFilter) (MessagePage, err
 		var qr int
 		var rcode sql.NullInt64
 		var qid sql.NullInt64
-		if err := rows.Scan(&row.ID, &row.TS, &row.Iface, &row.Proto, &row.Src, &row.Sport, &row.Dst, &row.Dport, &row.DNSID, &qr, &rcode, &qid, &row.QName, &row.QType); err != nil {
+		var qtype sql.NullInt64
+		if err := rows.Scan(&row.ID, &row.TS, &row.Iface, &row.Proto, &row.Src, &row.Sport, &row.Dst, &row.Dport, &row.DNSID, &qr, &rcode, &qid, &row.QName, &qtype); err != nil {
 			return page, err
 		}
+		row.QType = typeNameNull(qtype)
 		if qr == 1 {
 			row.QR = "response"
 		} else {
@@ -444,9 +446,11 @@ func (q *Query) questions(ctx context.Context, id int64) ([]QuestionJSON, error)
 	out := []QuestionJSON{}
 	for rows.Next() {
 		var qn QuestionJSON
-		if err := rows.Scan(&qn.Name, &qn.QType, &qn.QClass); err != nil {
+		var qtype int
+		if err := rows.Scan(&qn.Name, &qtype, &qn.QClass); err != nil {
 			return nil, err
 		}
+		qn.QType = TypeName(uint16(qtype))
 		out = append(out, qn)
 	}
 	return out, rows.Err()
@@ -461,9 +465,11 @@ func (q *Query) records(ctx context.Context, id int64, section string) ([]Record
 	out := []RecordJSON{}
 	for rows.Next() {
 		var rec RecordJSON
-		if err := rows.Scan(&rec.Name, &rec.RType, &rec.TTL, &rec.RData); err != nil {
+		var rtype int
+		if err := rows.Scan(&rec.Name, &rtype, &rec.TTL, &rec.RData); err != nil {
 			return nil, err
 		}
+		rec.RType = TypeName(uint16(rtype))
 		out = append(out, rec)
 	}
 	return out, rows.Err()
@@ -488,9 +494,11 @@ func (q *Query) Names(ctx context.Context, r Range, qtype *uint16, iface string,
 	out := []NameCount{}
 	for rows.Next() {
 		var n NameCount
-		if err := rows.Scan(&n.Name, &n.QType, &n.Queries, &n.NXDomain, &n.LastSeen); err != nil {
+		var qtype int
+		if err := rows.Scan(&n.Name, &qtype, &n.Queries, &n.NXDomain, &n.LastSeen); err != nil {
 			return nil, err
 		}
+		n.QType = TypeName(uint16(qtype))
 		out = append(out, n)
 	}
 	return out, rows.Err()
@@ -513,10 +521,12 @@ func (q *Query) NameHistory(ctx context.Context, r Range, name string, limit int
 		var qr int
 		var rcode sql.NullInt64
 		var qid sql.NullInt64
-		if err := rows.Scan(&ev.MessageID, &ev.TS, &ev.Iface, &qr, &rcode, &ev.Src, &qid, &ev.QType); err != nil {
+		var qtype sql.NullInt64
+		if err := rows.Scan(&ev.MessageID, &ev.TS, &ev.Iface, &qr, &rcode, &ev.Src, &qid, &qtype); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
+		ev.QType = typeNameNull(qtype)
 		if qr == 1 {
 			ev.QR = "response"
 			if rcode.Valid {
@@ -759,4 +769,13 @@ func prefixBounds(p netip.Prefix) (first, last []byte) {
 		end[byteI] |= 1 << bit
 	}
 	return start[:], end[:]
+}
+
+// typeNameNull is the mnemonic for a stored DNS type.
+// A missing type is the empty string.
+func typeNameNull(n sql.NullInt64) string {
+	if !n.Valid {
+		return ""
+	}
+	return TypeName(uint16(n.Int64))
 }

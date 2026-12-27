@@ -302,8 +302,14 @@ func TypeName(t uint16) string {
 		return "OPT"
 	case 43:
 		return "DS"
+	case 46:
+		return "RRSIG"
+	case 47:
+		return "NSEC"
 	case 48:
 		return "DNSKEY"
+	case 50:
+		return "NSEC3"
 	case 64:
 		return "SVCB"
 	case 65:
@@ -340,8 +346,14 @@ func ParseType(text string) (uint16, bool) {
 		return 33, true
 	case "DS":
 		return 43, true
+	case "RRSIG":
+		return 46, true
+	case "NSEC":
+		return 47, true
 	case "DNSKEY":
 		return 48, true
+	case "NSEC3":
+		return 50, true
 	case "HTTPS":
 		return 65, true
 	case "SVCB":
