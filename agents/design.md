@@ -87,7 +87,7 @@ What is painful if left unspecified, and what this plan pins down: header layout
 
 **Raw retention default is 6 hours. Rollup retention default is 30 days.** Traffic, ASN, talker, and reputation grains are **1 minute**. Geographic grain is **5 minutes**. Grains are schema, not config. Retention durations are config. The sweeper's `flows` budget is **40 batches of 5,000 rows per minute** (200,000), above the 120,000 rows/minute a 2,000 flows/s ingest inserts. Under 5 GiB free that budget rises to 80 batches and deletes keep running while raw inserts are shed. Stored `flow_start_ms` and `flow_end_ms` are clamped into `[received_at - timestamp_max_age, received_at + timestamp_skew_slack]` before insert, so a future device clock cannot hide a row from the sweeper.
 
-**SQLite `VACUUM` is off unless configured.** `db.vacuum_on_start` runs it after migrations and before listen. `db.vacuum_interval` of `0s` leaves the timer off. A positive interval is at least one minute. The first timer pass waits one full interval, including when startup vacuum already ran. Later passes wait that interval after the previous pass returns. `VACUUM` needs about as much free space as the database file. It waits until other SQL on this process finishes, drops idle connections, and rebuilds the file while those callers wait. Known free space below the file size skips the statement. A timer pass that fails is logged and the process keeps running. A startup vacuum that fails exits 1. SIGINT or SIGTERM during startup vacuum cancels the wait and exits 1.
+**SQLite `VACUUM` is off unless configured.** `db.vacuum_on_start` runs it after migrations and before listen. `db.vacuum_interval` of `0s` leaves the timer off. A positive interval is at least one minute. The first timer pass waits one full interval, including when startup vacuum already ran. Later passes wait that interval after the previous pass returns. The same two settings also rebuild `dns.database` when that path is set: startup vacuum runs after the DNS file opens and before listen, and a second timer on the same interval vacuums the DNS history file. `VACUUM` needs about as much free space as the database file. It waits until other SQL on that pool finishes, drops idle connections, and rebuilds the file while those callers wait. Known free space below the file size skips the statement. A timer pass that fails is logged and the process keeps running. A startup vacuum that fails exits 1. SIGINT or SIGTERM during startup vacuum cancels the wait and exits 1.
 
 **Heavy-hitter buckets are replaced, not added to.** The in-memory map is the source of truth for an open talker, reputation, or geo-path bucket. Every flush deletes that bucket's rows and inserts the post-prune map plus one `OTHER` row. `other_octets` does not include octets that are also stored on a kept key. A closed bucket is loaded, updated, pruned, and replaced. It is never a blind `ON CONFLICT DO UPDATE` add.
 
@@ -282,7 +282,9 @@ type HTTP struct {
 // DB is the SQLite file and the writer batch. BusyTimeout is also the DSN
 // busy_timeout. RawRetention and RollupRetention are the sweeper horizons.
 // VacuumOnStart runs VACUUM once after open and before listen.
-// VacuumInterval runs VACUUM on that period. Zero leaves the timer off.
+// When dns.database is set, the same pass also rebuilds that DNS history file.
+// VacuumInterval runs VACUUM on that period, including the DNS history file
+// when that path is set. Zero leaves the timer off.
 type DB struct {
 	Path            string        `toml:"path"`
 	BusyTimeout     time.Duration `toml:"busy_timeout"`
@@ -1726,8 +1728,8 @@ batch_size = 2000
 batch_interval = "500ms"
 raw_retention = "6h"
 rollup_retention = "720h"        # 30 days
-vacuum_on_start = false          # VACUUM after open, before listen
-vacuum_interval = "0s"           # 0s off; otherwise at least 1m
+vacuum_on_start = false          # VACUUM after open, before listen; also dns.database when set
+vacuum_interval = "0s"           # 0s off; otherwise at least 1m; also dns.database when set
 
 [enrich]
 geoip_ttl = "24h"
@@ -1774,7 +1776,7 @@ Two decode workers call `decode.Session.Accept`. Accept does not enqueue. The wo
 
 The datagram queue is the bound on packets waiting to be decoded. It is not sized for the 240,000-flow burst. That burst is absorbed only when decode keeps up and the writer is the bottleneck, by `flow_queue` and `writer_queue`.
 
-Shutdown on SIGINT or SIGTERM: close the UDP socket, stop reads, drain queues for up to 5 seconds, cancel the vacuum loop and wait for an in-progress `VACUUM`, stop retention deletes, flush the writer, `PRAGMA wal_checkpoint(TRUNCATE)`, exit 0. A second signal exits 1 immediately.
+Shutdown on SIGINT or SIGTERM: close the UDP socket, stop reads, drain queues for up to 5 seconds, cancel the vacuum loops and wait for an in-progress `VACUUM` on the flow file or the DNS history file, stop retention deletes, flush the writer, `PRAGMA wal_checkpoint(TRUNCATE)`, exit 0. A second signal exits 1 immediately.
 
 Ingest tests use a real `127.0.0.1` UDP socket. `net.Pipe` is a stream and has no `ReadFromUDP`, so it is not the ingest fixture. `FuzzDispatch` is a `testing.F` target in this same pull request, seeded with the golden datagrams.
 

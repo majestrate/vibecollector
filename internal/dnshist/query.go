@@ -219,7 +219,7 @@ func (q *Query) Sessions(ctx context.Context, limit int) ([]Session, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := q.db.stmts.listSessions.QueryContext(ctx, limit)
+	rows, err := q.db.stmtQuery(ctx, q.db.stmts.listSessions, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -297,10 +297,10 @@ func (q *Query) Messages(ctx context.Context, f MessageFilter) (MessagePage, err
 	}
 	start := f.Start.UTC().Format(time.RFC3339Nano)
 	end := f.End.UTC().Format(time.RFC3339Nano)
-	var rows *sql.Rows
+	var rows *gatedRows
 	switch {
 	case f.Src != "":
-		rows, err = q.db.stmts.listMessagesSrc.QueryContext(ctx,
+		rows, err = q.db.stmtQuery(ctx, q.db.stmts.listMessagesSrc,
 			f.Src, start, end,
 			cursorSet, cursorID,
 			f.Iface, f.Iface,
@@ -315,7 +315,7 @@ func (q *Query) Messages(ctx context.Context, f MessageFilter) (MessagePage, err
 			f.Limit+1,
 		)
 	case f.Dst != "":
-		rows, err = q.db.stmts.listMessagesDst.QueryContext(ctx,
+		rows, err = q.db.stmtQuery(ctx, q.db.stmts.listMessagesDst,
 			f.Dst, start, end,
 			cursorSet, cursorID,
 			f.Iface, f.Iface,
@@ -330,7 +330,7 @@ func (q *Query) Messages(ctx context.Context, f MessageFilter) (MessagePage, err
 			f.Limit+1,
 		)
 	default:
-		rows, err = q.db.stmts.listMessages.QueryContext(ctx,
+		rows, err = q.db.stmtQuery(ctx, q.db.stmts.listMessages,
 			start, end,
 			cursorSet, cursorID,
 			f.Iface, f.Iface,
@@ -392,7 +392,7 @@ func (q *Query) Message(ctx context.Context, id int64, raw bool) (MessageDetail,
 	var qid sql.NullInt64
 	var aa, tc, rd, ra, ad, cd int
 	var payload []byte
-	err := q.db.stmts.getMessage.QueryRowContext(ctx, id).
+	err := q.db.stmtQueryRow(ctx, q.db.stmts.getMessage, id).
 		Scan(&d.ID, &d.TS, &d.Iface, &d.Proto, &d.Src, &d.Sport, &d.Dst, &d.Dport, &d.DNSID, &qr, &d.Opcode, &rcode, &aa, &tc, &rd, &ra, &ad, &cd, &qid, &payload)
 	if err == sql.ErrNoRows {
 		return MessageDetail{}, false, nil
@@ -436,7 +436,7 @@ func (q *Query) Message(ctx context.Context, id int64, raw bool) (MessageDetail,
 }
 
 func (q *Query) questions(ctx context.Context, id int64) ([]QuestionJSON, error) {
-	rows, err := q.db.stmts.listQuestions.QueryContext(ctx, id)
+	rows, err := q.db.stmtQuery(ctx, q.db.stmts.listQuestions, id)
 	if err != nil {
 		return nil, err
 	}
@@ -453,7 +453,7 @@ func (q *Query) questions(ctx context.Context, id int64) ([]QuestionJSON, error)
 }
 
 func (q *Query) records(ctx context.Context, id int64, section string) ([]RecordJSON, error) {
-	rows, err := q.db.stmts.listRecords.QueryContext(ctx, id, section)
+	rows, err := q.db.stmtQuery(ctx, q.db.stmts.listRecords, id, section)
 	if err != nil {
 		return nil, err
 	}
@@ -478,7 +478,7 @@ func (q *Query) Names(ctx context.Context, r Range, qtype *uint16, iface string,
 	if qtype != nil {
 		qt = int(*qtype)
 	}
-	rows, err := q.db.stmts.listNames.QueryContext(ctx,
+	rows, err := q.db.stmtQuery(ctx, q.db.stmts.listNames,
 		r.Start.UTC().Format(time.RFC3339Nano), r.End.UTC().Format(time.RFC3339Nano),
 		iface, iface, qt, qt, limit)
 	if err != nil {
@@ -502,12 +502,11 @@ func (q *Query) NameHistory(ctx context.Context, r Range, name string, limit int
 		limit = 100
 	}
 	name = CanonicalName(name)
-	rows, err := q.db.stmts.nameHistory.QueryContext(ctx,
+	rows, err := q.db.stmtQuery(ctx, q.db.stmts.nameHistory,
 		r.Start.UTC().Format(time.RFC3339Nano), r.End.UTC().Format(time.RFC3339Nano), name, name, limit)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	out := []NameEvent{}
 	for rows.Next() {
 		var ev NameEvent
@@ -515,6 +514,7 @@ func (q *Query) NameHistory(ctx context.Context, r Range, name string, limit int
 		var rcode sql.NullInt64
 		var qid sql.NullInt64
 		if err := rows.Scan(&ev.MessageID, &ev.TS, &ev.Iface, &qr, &rcode, &ev.Src, &qid, &ev.QType); err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
 		if qr == 1 {
@@ -522,13 +522,6 @@ func (q *Query) NameHistory(ctx context.Context, r Range, name string, limit int
 			if rcode.Valid {
 				name := RCodeName(uint8(rcode.Int64))
 				ev.RCode = &name
-			}
-			ans, err := q.records(ctx, ev.MessageID, "answer")
-			if err != nil {
-				return nil, err
-			}
-			for _, a := range ans {
-				ev.Answers = append(ev.Answers, fmt.Sprintf("%s %s ttl %d", a.RType, a.RData, a.TTL))
 			}
 		} else {
 			ev.QR = "query"
@@ -538,7 +531,29 @@ func (q *Query) NameHistory(ctx context.Context, r Range, name string, limit int
 		}
 		out = append(out, ev)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	// Load answers after the history cursor closes so Vacuum can take the pool
+	// between the two queries. A nested share while the cursor is open would
+	// deadlock if Vacuum started waiting.
+	for i := range out {
+		if out[i].QR != "response" {
+			continue
+		}
+		ans, err := q.records(ctx, out[i].MessageID, "answer")
+		if err != nil {
+			return nil, err
+		}
+		for _, a := range ans {
+			out[i].Answers = append(out[i].Answers, fmt.Sprintf("%s %s ttl %d", a.RType, a.RData, a.TTL))
+		}
+	}
+	return out, nil
 }
 
 // Clients ranks query source addresses in the range.
@@ -548,12 +563,12 @@ func (q *Query) Clients(ctx context.Context, r Range, iface string, limit int) (
 	}
 	start := r.Start.UTC().Format(time.RFC3339Nano)
 	end := r.End.UTC().Format(time.RFC3339Nano)
-	var rows *sql.Rows
+	var rows *gatedRows
 	var err error
 	if iface != "" {
-		rows, err = q.db.stmts.listClientsIface.QueryContext(ctx, iface, start, end, limit)
+		rows, err = q.db.stmtQuery(ctx, q.db.stmts.listClientsIface, iface, start, end, limit)
 	} else {
-		rows, err = q.db.stmts.listClients.QueryContext(ctx, start, end, iface, iface, limit)
+		rows, err = q.db.stmtQuery(ctx, q.db.stmts.listClients, start, end, iface, iface, limit)
 	}
 	if err != nil {
 		return nil, err
@@ -582,7 +597,7 @@ func (q *Query) Failures(ctx context.Context, r Range, iface string, limit int, 
 	if err != nil {
 		return page, err
 	}
-	rows, err := q.db.stmts.listFailures.QueryContext(ctx,
+	rows, err := q.db.stmtQuery(ctx, q.db.stmts.listFailures,
 		r.Start.UTC().Format(time.RFC3339Nano), r.End.UTC().Format(time.RFC3339Nano),
 		cursorSet, cursorID, iface, iface, limit+1)
 	if err != nil {
@@ -638,7 +653,7 @@ func (q *Query) Addrs(ctx context.Context, f AddrFilter) (AddrPage, error) {
 	if f.QType != nil {
 		qtype = int(*f.QType)
 	}
-	rows, err := q.db.stmts.listAddrs.QueryContext(ctx,
+	rows, err := q.db.stmtQuery(ctx, q.db.stmts.listAddrs,
 		f.Start.UTC().Format(time.RFC3339Nano), f.End.UTC().Format(time.RFC3339Nano),
 		family, first, last,
 		cursorSet, cursorID,

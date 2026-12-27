@@ -136,9 +136,11 @@ type OAuth2 struct {
 
 // DB is the SQLite file and the writer batch. BusyTimeout is also the DSN
 // busy_timeout. RawRetention and RollupRetention are the sweeper horizons.
-// VacuumOnStart runs VACUUM once after the file is opened and before the
-// process listens. VacuumInterval runs VACUUM on that period while the
-// process is up. Zero leaves the timer off. The two settings are independent.
+// VacuumOnStart runs VACUUM once after the flow file is opened and before the
+// process listens. When dns.database is set, the same pass also rebuilds that
+// DNS history file after it opens. VacuumInterval runs VACUUM on that period
+// while the process is up, on the flow file and on the DNS history file when
+// that path is set. Zero leaves the timer off. The two settings are independent.
 // A positive interval shorter than one minute is ErrBadConfig.
 type DB struct {
 	Path            string        `toml:"path"`

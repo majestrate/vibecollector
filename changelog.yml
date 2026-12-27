@@ -1,5 +1,5 @@
 - semver: "0.1.1-1"
-  date: "2026-12-27T16:54:27Z"
+  date: "2026-12-27T17:19:03Z"
   packager: "Jeff Becker <jeff@llarp.net>"
   deb:
     urgency: medium
@@ -11,6 +11,7 @@
     - note: "Page DNS message, address, and failure lists with the same cursor and next_cursor fields as the flow table."
     - note: "Seal REST list cursors with ChaCha20-Poly1305 using an API secret stored in the collector database."
     - note: "Log each schema migration stage at info before the collector listens."
+    - note: "Apply db.vacuum_on_start and db.vacuum_interval to the DNS history database as well as the flow database."
 - semver: "0.1.0-1"
   date: "2026-12-27T16:09:24Z"
   packager: "Jeff Becker <jeff@llarp.net>"

@@ -162,6 +162,31 @@ func run(cfg *config.Config) int {
 			return 1
 		}
 		httpSrv.SetDNS(dnsQuery)
+		if cfg.DB.VacuumOnStart {
+			vacCtx, vacStop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+			err := dnsDB.Vacuum(vacCtx)
+			vacStop()
+			if err != nil {
+				slog.Error("dns vacuum", "when", "startup", "err", err)
+				_ = dnsDB.Close()
+				if asnDB != nil {
+					_ = asnDB.Close()
+				}
+				return 1
+			}
+		}
+	}
+	var dnsVacuumer *dnshist.Vacuumer
+	if cfg.DB.VacuumInterval > 0 && dnsDB != nil {
+		dnsVacuumer, err = dnshist.NewVacuumer(dnsDB, cfg.DB.VacuumInterval)
+		if err != nil {
+			slog.Error("dns vacuum", "err", err)
+			_ = dnsDB.Close()
+			if asnDB != nil {
+				_ = asnDB.Close()
+			}
+			return 1
+		}
 	}
 	// Not a child of the pipeline context: canceling HTTP must not drop the drain.
 	httpCtx, httpCancel := context.WithCancel(context.Background())
@@ -213,6 +238,13 @@ func run(cfg *config.Config) int {
 		go func() {
 			defer vacuumWG.Done()
 			_ = vacuumer.Run(vacuumCtx)
+		}()
+	}
+	if dnsVacuumer != nil {
+		vacuumWG.Add(1)
+		go func() {
+			defer vacuumWG.Done()
+			_ = dnsVacuumer.Run(vacuumCtx)
 		}()
 	}
 	drainWG.Add(1)

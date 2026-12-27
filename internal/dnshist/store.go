@@ -15,6 +15,7 @@ import (
 
 // DB is the DNS history file. Query reads it. The capture writer inserts into it.
 // SQL lives in the embedded sql/ files and is prepared at Open.
+// Vacuum rebuilds the file. Writers, the sweeper, and queries wait until it returns.
 type DB struct {
 	pool      *sql.DB
 	path      string
@@ -23,6 +24,11 @@ type DB struct {
 	mu        sync.Mutex
 	session   int64
 	pending   map[pairKey]pendingQuery
+	// gate keeps Vacuum from running beside another statement on this pool.
+	gate sqlGate
+	// maxOpen and maxIdle are the pool limits Vacuum restores.
+	maxOpen int
+	maxIdle int
 }
 
 type pairKey struct {
@@ -72,8 +78,8 @@ func Open(cfg config.DNS) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	pool.SetMaxOpenConns(4)
-	pool.SetMaxIdleConns(2)
+	pool.SetMaxOpenConns(poolConns)
+	pool.SetMaxIdleConns(poolIdle)
 	if err := applyMigrations(pool); err != nil {
 		pool.Close()
 		return nil, err
@@ -87,7 +93,15 @@ func Open(cfg config.DNS) (*DB, error) {
 	if ret <= 0 {
 		ret = 168 * time.Hour
 	}
-	return &DB{pool: pool, path: cfg.Database, retention: ret, stmts: prepared, pending: map[pairKey]pendingQuery{}}, nil
+	db := &DB{
+		pool: pool, path: cfg.Database, retention: ret, stmts: prepared,
+		pending: map[pairKey]pendingQuery{},
+		maxOpen: poolConns, maxIdle: poolIdle,
+	}
+	// cond must point at this db.gate.mu. Copying the gate after this sets
+	// the condition on a different mutex.
+	db.gate.cond = sync.NewCond(&db.gate.mu)
+	return db, nil
 }
 
 // Path is the database file Open used.
@@ -110,7 +124,7 @@ func (db *DB) Close() error {
 
 // BeginSession inserts a capture_session row and returns its id.
 func (db *DB) BeginSession(ctx context.Context) (int64, error) {
-	res, err := db.stmts.beginSession.ExecContext(ctx, time.Now().UTC().Format(time.RFC3339Nano))
+	res, err := db.stmtExec(ctx, db.stmts.beginSession, time.Now().UTC().Format(time.RFC3339Nano))
 	if err != nil {
 		return 0, err
 	}
@@ -126,7 +140,7 @@ func (db *DB) BeginSession(ctx context.Context) (int64, error) {
 
 // EndSession writes the end time and counters for session id.
 func (db *DB) EndSession(ctx context.Context, id int64, captured, dropped, failures int64) error {
-	_, err := db.stmts.endSession.ExecContext(ctx, time.Now().UTC().Format(time.RFC3339Nano), captured, dropped, failures, id)
+	_, err := db.stmtExec(ctx, db.stmts.endSession, time.Now().UTC().Format(time.RFC3339Nano), captured, dropped, failures, id)
 	return err
 }
 
@@ -145,7 +159,7 @@ func (db *DB) Write(ctx context.Context, ev Event) error {
 		session = id
 	}
 	if ev.Message == nil {
-		_, err := db.stmts.insertFailure.ExecContext(ctx, session, ev.Time.UTC().Format(time.RFC3339Nano), ev.Iface, ev.Proto, addrText(ev.Src), ev.SrcPort, addrText(ev.Dst), ev.DstPort, ev.Failure, ev.Raw)
+		_, err := db.stmtExec(ctx, db.stmts.insertFailure, session, ev.Time.UTC().Format(time.RFC3339Nano), ev.Iface, ev.Proto, addrText(ev.Src), ev.SrcPort, addrText(ev.Dst), ev.DstPort, ev.Failure, ev.Raw)
 		return err
 	}
 	return db.writeMessage(ctx, session, ev)
@@ -153,6 +167,8 @@ func (db *DB) Write(ctx context.Context, ev Event) error {
 
 func (db *DB) writeMessage(ctx context.Context, session int64, ev Event) error {
 	msg := ev.Message
+	release := db.gate.share()
+	defer release()
 	tx, err := db.pool.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -284,10 +300,10 @@ func (db *DB) takePair(ev Event, dnsID uint16) (int64, bool) {
 // and address rows cascade. Parse failures older than the same horizon are deleted.
 func (db *DB) Sweep(ctx context.Context, now time.Time) error {
 	cut := now.UTC().Add(-db.retention).Format(time.RFC3339Nano)
-	if _, err := db.stmts.deleteMessagesBefore.ExecContext(ctx, cut); err != nil {
+	if _, err := db.stmtExec(ctx, db.stmts.deleteMessagesBefore, cut); err != nil {
 		return err
 	}
-	_, err := db.stmts.deleteFailuresBefore.ExecContext(ctx, cut)
+	_, err := db.stmtExec(ctx, db.stmts.deleteFailuresBefore, cut)
 	return err
 }
 
