@@ -1,11 +1,15 @@
 # CI pipeline: lint, then unit tests, then packages.
 # A linter failure skips tests and packages. A unit test failure skips packages.
+# Runs on pushes to dev and on tags that start with v.
 
 name: CI
 
 on:
   push:
-  pull_request:
+    branches:
+      - dev
+    tags:
+      - "v*"
 
 permissions:
   contents: read
