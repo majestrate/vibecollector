@@ -4,7 +4,8 @@
 name: "vibecollector"
 arch: "amd64"
 platform: "linux"
-version: "0.1.0"
+# Package version is internal/version.Version. cmd/build sets VERSION.
+version: ${VERSION}
 section: "default"
 priority: "extra"
 provides:

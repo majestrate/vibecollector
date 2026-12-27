@@ -5,13 +5,14 @@
 Requirements:
 
 * go >= 1.27
-* [nfpm](https://nfpm.goreleaser.com/docs/install/)
+
+The package version is `Version` in `internal/version/version.go`. `make package` builds the binaries and writes the deb and rpm with that version.
 
 To make a deb and rpm package do the following:
 
     $ make package
 
-If you do not want to install nfpm you can build it manually:
+To build the binaries without packaging:
 
     $ make compile
 

@@ -1,4 +1,4 @@
-.PHONY: clean compile test
+.PHONY: clean compile test package
 
 PREFIX  ?= /usr/local
 BINDIR  ?= $(PREFIX)/bin
@@ -67,6 +67,4 @@ clean-package:
 	rm -rfv dist
 
 package: compile
-	mkdir -vp dist
-	nfpm pkg --packager deb --target dist
-	nfpm pkg --packager rpm --target dist
+	go run ./cmd/build
