@@ -143,7 +143,11 @@ func run(cfg *config.Config) int {
 	if opened, ok := asnDB.(*iptoasn.DB); ok {
 		asnDir = opened
 	}
-	httpSrv, err := api.NewServer(cfg.HTTP, cfg.OAuth2, query, db, counters, ui.Files, asnDir)
+	var geoDir api.GeoIPDirectory
+	if opened, ok := geoDB.(*geoip.DB); ok {
+		geoDir = opened
+	}
+	httpSrv, err := api.NewServer(cfg.HTTP, cfg.OAuth2, query, db, counters, ui.Files, asnDir, geoDir)
 	if err != nil {
 		slog.Error("http", "err", err)
 		closeEnrich(asnDB, geoDB)

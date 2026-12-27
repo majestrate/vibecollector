@@ -9,7 +9,7 @@ import (
 // The empty suffix is the sentinel form used when no equality filter is set.
 var flowReadSuffixes = []string{
 	"", "_src", "_dst", "_exporter", "_proto", "_noproto",
-	"_src_port", "_dst_port", "_port", "_country", "_asn",
+	"_src_port", "_dst_port", "_port", "_country", "_city", "_asn",
 }
 
 // flowReadSet is one flow-table query and the equality variants that can use
@@ -47,7 +47,7 @@ func closeFlowReads(set flowReadSet) {
 }
 
 // flowReadSuffix chooses the prepared statement whose equality can use an index.
-// A more selective address or exporter wins over port, ASN, country, and protocol.
+// A more selective address or exporter wins over port, ASN, country, city, and protocol.
 func flowReadSuffix(f Filter) string {
 	switch {
 	case f.Src != nil:
@@ -66,6 +66,8 @@ func flowReadSuffix(f Filter) string {
 		return "_asn"
 	case f.Country != nil:
 		return "_country"
+	case f.City != nil:
+		return "_city"
 	case f.noProtocol:
 		return "_noproto"
 	case f.Proto != nil:
@@ -178,8 +180,15 @@ func flowSideArgs(f Filter, suffix string, repSubstr bool, start, end int64) []a
 	}
 	if suffix == "_country" {
 		args = append(args, country, start, end, country, start, end)
-	} else {
+	} else if suffix != "_city" {
 		args = append(args, country, country, country)
+	}
+	city := ""
+	if f.City != nil {
+		city = *f.City
+	}
+	if suffix == "_city" {
+		args = append(args, city, start, end, city, start, end)
 	}
 	if suffix == "_asn" {
 		args = append(args,
@@ -193,15 +202,54 @@ func flowSideArgs(f Filter, suffix string, repSubstr bool, start, end int64) []a
 	}
 	args = append(args,
 		reputation, repMode, reputation, reputation, repMode, reputation, reputation,
-		sampled, sampled,
 	)
+	args = append(args, geoFilterArgs(f, suffix)...)
+	args = append(args, sampled, sampled)
 	return args
+}
+
+// geoFilterArgs binds city, region, and the coordinate box.
+// suffix _city omits the generic city predicate because that variant
+// already binds the indexed city equality.
+func geoFilterArgs(f Filter, suffix string) []any {
+	city, region := "", ""
+	if f.City != nil {
+		city = *f.City
+	}
+	if f.Region != nil {
+		region = *f.Region
+	}
+	args := make([]any, 0, 23)
+	if suffix != "_city" {
+		args = append(args, city, city, city)
+	}
+	args = append(args, region, region, region)
+	return append(args, bboxArgs(f)...)
+}
+
+// bboxArgs binds the coordinate box for the source end and then the destination end.
+// A nil bound is unset. The box is off when every bound is nil.
+func bboxArgs(f Filter) []any {
+	set := 0
+	if f.MinLat != nil || f.MaxLat != nil || f.MinLon != nil || f.MaxLon != nil {
+		set = 1
+	}
+	side := []any{set}
+	for _, bound := range []*float64{f.MinLat, f.MaxLat, f.MinLon, f.MaxLon} {
+		if bound == nil {
+			side = append(side, 0, 0.0)
+			continue
+		}
+		side = append(side, 1, *bound)
+	}
+	out := append([]any{}, side...)
+	return append(out, side[1:]...)
 }
 
 // listFlowSideArgs binds one UNION branch of a list_flows variant.
 // Those branches use a single equality instead of the aggregation IN lookup.
 func listFlowSideArgs(f Filter, suffix string, start, end int64) []any {
-	if suffix != "_port" && suffix != "_country" && suffix != "_asn" {
+	if suffix != "_port" && suffix != "_country" && suffix != "_city" && suffix != "_asn" {
 		return flowSideArgs(f, suffix, true, start, end)
 	}
 	src, dst := "", ""
@@ -259,8 +307,15 @@ func listFlowSideArgs(f Filter, suffix string, start, end int64) []any {
 	args = append(args, protoMode, protoMode, protoMode, proto, exporter, exporter)
 	if suffix == "_country" {
 		args = append(args, country)
-	} else {
+	} else if suffix != "_city" {
 		args = append(args, country, country, country)
+	}
+	if suffix == "_city" {
+		city := ""
+		if f.City != nil {
+			city = *f.City
+		}
+		args = append(args, city)
 	}
 	if suffix == "_asn" {
 		args = append(args, asn)
@@ -269,8 +324,9 @@ func listFlowSideArgs(f Filter, suffix string, start, end int64) []any {
 	}
 	args = append(args,
 		reputation, repMode, reputation, reputation, repMode, reputation, reputation,
-		sampled, sampled,
 	)
+	args = append(args, geoFilterArgs(f, suffix)...)
+	args = append(args, sampled, sampled)
 	return args
 }
 
@@ -281,12 +337,12 @@ func flowRangeArgsFor(f Filter, suffix string, repSubstr bool) []any {
 }
 
 // listFlowsArgs binds list_flows or one of its variants.
-// Port, country, and ASN variants are a UNION of two or four branches, and
+// Port, country, city, and ASN variants are a UNION of two or four branches, and
 // each branch repeats the window, the other filters, and the cursor.
 func listFlowsArgs(f Filter, suffix string, cursorSet int, cur keyCursor, lim int) []any {
 	start, end := f.Start.UnixMilli(), f.End.UnixMilli()
 	cursor := []any{cursorSet, cur.ms, cur.ms, cur.id}
-	if suffix != "_port" && suffix != "_country" && suffix != "_asn" {
+	if suffix != "_port" && suffix != "_country" && suffix != "_city" && suffix != "_asn" {
 		args := []any{start, end}
 		args = append(args, flowSideArgs(f, suffix, true, start, end)...)
 		args = append(args, cursor...)

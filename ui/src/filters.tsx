@@ -15,6 +15,12 @@ export interface Filters {
   proto?: string;
   exporter?: string;
   country?: string;
+  city?: string;
+  region?: string;
+  min_lat?: string;
+  max_lat?: string;
+  min_lon?: string;
+  max_lon?: string;
   asn?: string;
   reputation?: string;
   sampled?: "true" | "false";

@@ -1,5 +1,6 @@
 import type { ReactElement } from "react";
 import { useFilters } from "../filters";
+import { geoText } from "../geoip";
 import { asText, QueryBody, useGET } from "../query";
 
 interface RepRow {
@@ -9,6 +10,12 @@ interface RepRow {
   octets: string;
   packets: string;
   flows: number | string;
+  geo?: string;
+  country?: string;
+  region?: string;
+  city?: string;
+  lat?: number;
+  lon?: number;
 }
 
 interface Reputation {
@@ -36,6 +43,7 @@ export function ReputationView(): ReactElement {
             <tr>
               <th>Direction</th>
               <th>Address</th>
+              <th>GeoIP</th>
               <th>Category</th>
               <th>Octets</th>
               <th>Packets</th>
@@ -47,6 +55,7 @@ export function ReputationView(): ReactElement {
               <tr key={`${row.direction}-${row.addr}-${row.category}-${i}`}>
                 <td>{row.direction}</td>
                 <td>{row.addr}</td>
+                <td>{geoText(row.geo, row.country, row.region, row.city, row.lat, row.lon)}</td>
                 <td>{row.category}</td>
                 <td>{asText(row.octets)}</td>
                 <td>{asText(row.packets)}</td>

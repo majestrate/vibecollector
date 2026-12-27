@@ -1,6 +1,7 @@
 import { useState, type ReactElement } from "react";
 import { Bar, BarChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { useFilters } from "../filters";
+import { geoText } from "../geoip";
 import { asText, plotNumber, QueryBody, useGET } from "../query";
 
 interface TalkerRow {
@@ -8,6 +9,12 @@ interface TalkerRow {
   octets: string;
   packets: string;
   flows: number | string;
+  geo?: string;
+  country?: string;
+  region?: string;
+  city?: string;
+  lat?: number;
+  lon?: number;
 }
 
 interface Talkers {
@@ -28,7 +35,7 @@ export function TalkersView(): ReactElement {
   const [limit, setLimit] = useState("20");
   const query = useGET<Talkers>("/talkers", { by, limit });
   const data = (query.data?.rows ?? []).map((row) => ({
-    label: `${row.addr} · ${asText(row.octets)}`,
+    label: `${row.addr}${geoSuffix(row)} · ${asText(row.octets)}`,
     octets: plotNumber(row.octets),
     packets: asText(row.packets),
     flows: asText(row.flows),
@@ -53,6 +60,11 @@ export function TalkersView(): ReactElement {
       </QueryBody>
     </section>
   );
+}
+
+function geoSuffix(row: TalkerRow): string {
+  const text = geoText(row.geo, row.country, row.region, row.city, row.lat, row.lon);
+  return text ? ` ${text}` : "";
 }
 
 function Bars({ data }: { data: { label: string; octets: number; packets: string; flows: string }[] }): ReactElement {

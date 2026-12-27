@@ -79,6 +79,7 @@ type Server struct {
 	cache     *Cache
 	ui        fs.FS
 	asn       ASNDirectory
+	geo       GeoIPDirectory
 	dns       *dnshist.Query
 	spec      []byte
 	mux       *http.ServeMux
@@ -106,10 +107,12 @@ type authCode struct {
 // ui is the static tree. A nil ui serves no files.
 // asn is the local ASN database. A nil asn leaves GET /asn and POST /asn-backfill
 // unconfigured; they write nothing and return not_configured.
+// geo is the local GeoIP database. A nil geo leaves GET /geoip and POST /geoip-backfill
+// unconfigured. Address rows then carry geo outcome not_configured.
 // A non-positive query-cache TTL or entry cap returns ErrBadCap.
 // clients must already hold the persisted API secret used to seal cursors.
 // The handler does not terminate TLS.
-func NewServer(cfg config.HTTP, oauth config.OAuth2, q *store.Query, clients *store.DB, counters *obs.Counters, ui fs.FS, asn ASNDirectory) (*Server, error) {
+func NewServer(cfg config.HTTP, oauth config.OAuth2, q *store.Query, clients *store.DB, counters *obs.Counters, ui fs.FS, asn ASNDirectory, geo GeoIPDirectory) (*Server, error) {
 	if q == nil {
 		return nil, fmt.Errorf("%w: query", ErrNilDep)
 	}
@@ -162,6 +165,7 @@ func NewServer(cfg config.HTTP, oauth config.OAuth2, q *store.Query, clients *st
 		cache:     cache,
 		ui:        ui,
 		asn:       asn,
+		geo:       geo,
 		spec:      spec,
 		mux:       http.NewServeMux(),
 		cursorKey: cursorKey,
@@ -184,6 +188,7 @@ func (s *Server) routes() {
 	}
 	s.netdbRoutes()
 	s.asnRoutes()
+	s.geoIPRoutes()
 	s.dnsRoutes()
 	if s.ui != nil {
 		s.mux.Handle("/", s.uiHandler())
@@ -340,7 +345,7 @@ func (s *Server) route(name string) http.HandlerFunc {
 				if err != nil {
 					return nil, err
 				}
-				return json.Marshal(exportersJSON(rows))
+				return json.Marshal(s.exportersJSON(ctx, rows))
 			})
 		default:
 			f, err := parseFilter(r, name)
@@ -411,7 +416,7 @@ func (s *Server) load(ctx context.Context, name string, f store.Filter) ([]byte,
 		if err != nil {
 			return nil, err
 		}
-		return json.Marshal(talkersJSON(rows))
+		return json.Marshal(s.talkersJSON(ctx, rows))
 	case "asns":
 		rows, err := s.q.ASNs(ctx, f)
 		if err != nil {
@@ -423,7 +428,7 @@ func (s *Server) load(ctx context.Context, name string, f store.Filter) ([]byte,
 		if err != nil {
 			return nil, err
 		}
-		return json.Marshal(repJSON(rows))
+		return json.Marshal(s.repJSON(ctx, rows))
 	case "geo":
 		g, err := s.q.Geo(ctx, f)
 		if err != nil {
@@ -1107,6 +1112,9 @@ func fillFilters(f *store.Filter, q url.Values, kind string) error {
 		}
 		f.Country = &s
 	}
+	if err := fillGeoFilters(f, q); err != nil {
+		return err
+	}
 	if s := q.Get("asn"); s != "" {
 		n, err := strconv.ParseUint(s, 10, 32)
 		if err != nil {
@@ -1147,6 +1155,55 @@ func fillFilters(f *store.Filter, q url.Values, kind string) error {
 	}
 	f.Cursor = q.Get("cursor")
 	return nil
+}
+
+// fillGeoFilters reads city, region, and coordinate bounds.
+// city and region match either end. A bound is a decimal degree.
+// Latitude is -90 to 90 and longitude is -180 to 180. A minimum above its maximum is rejected.
+func fillGeoFilters(f *store.Filter, q url.Values) error {
+	if s := q.Get("city"); s != "" {
+		if len(s) > 128 {
+			return errBadRange
+		}
+		f.City = &s
+	}
+	if s := q.Get("region"); s != "" {
+		if len(s) > 128 {
+			return errBadRange
+		}
+		f.Region = &s
+	}
+	var err error
+	if f.MinLat, err = parseBound(q.Get("min_lat"), -90, 90); err != nil {
+		return err
+	}
+	if f.MaxLat, err = parseBound(q.Get("max_lat"), -90, 90); err != nil {
+		return err
+	}
+	if f.MinLon, err = parseBound(q.Get("min_lon"), -180, 180); err != nil {
+		return err
+	}
+	if f.MaxLon, err = parseBound(q.Get("max_lon"), -180, 180); err != nil {
+		return err
+	}
+	if f.MinLat != nil && f.MaxLat != nil && *f.MinLat > *f.MaxLat {
+		return errBadRange
+	}
+	if f.MinLon != nil && f.MaxLon != nil && *f.MinLon > *f.MaxLon {
+		return errBadRange
+	}
+	return nil
+}
+
+func parseBound(text string, min, max float64) (*float64, error) {
+	if text == "" {
+		return nil, nil
+	}
+	v, err := strconv.ParseFloat(text, 64)
+	if err != nil || v < min || v > max {
+		return nil, errBadRange
+	}
+	return &v, nil
 }
 
 func parseIP(s string) (netip.Addr, error) {
@@ -1211,12 +1268,13 @@ type exporterBody struct {
 	GapFlows        uint64 `json:"gap_flows"`
 	GapPackets      uint64 `json:"gap_packets"`
 	GapRecords      uint64 `json:"gap_records"`
+	geoFields
 }
 
-func exportersJSON(rows []store.ExporterRow) map[string]any {
+func (s *Server) exportersJSON(ctx context.Context, rows []store.ExporterRow) map[string]any {
 	out := make([]exporterBody, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, exporterBody{
+		body := exporterBody{
 			Exporter:        row.Exporter,
 			Domain:          row.Domain,
 			Version:         row.Version,
@@ -1228,46 +1286,58 @@ func exportersJSON(rows []store.ExporterRow) map[string]any {
 			GapFlows:        row.GapFlows,
 			GapPackets:      row.GapPackets,
 			GapRecords:      row.GapRecords,
-		})
+		}
+		body.geoFields = s.lookupGeo(ctx, row.Exporter)
+		out = append(out, body)
 	}
 	return map[string]any{"exporters": out}
 }
 
 type flowBody struct {
-	ID                int64   `json:"id"`
-	Start             string  `json:"start"`
-	End               string  `json:"end"`
-	Exporter          string  `json:"exporter"`
-	Domain            int64   `json:"domain"`
-	Version           int     `json:"version"`
-	Src               string  `json:"src"`
-	Dst               string  `json:"dst"`
-	SrcPort           *int    `json:"src_port,omitempty"`
-	DstPort           *int    `json:"dst_port,omitempty"`
-	Proto             *int    `json:"proto,omitempty"`
-	Packets           dec     `json:"packets"`
-	Octets            dec     `json:"octets"`
-	CounterSemantics  string  `json:"counter_semantics"`
-	OctetSemantics    string  `json:"octet_semantics"`
-	FlowDirection     *int    `json:"flow_direction,omitempty"`
-	Sampled           bool    `json:"sampled"`
-	SamplingInterval  *int64  `json:"sampling_interval,omitempty"`
-	SamplingAlgorithm *int    `json:"sampling_algorithm,omitempty"`
-	ClockClamped      bool    `json:"clock_clamped"`
-	BGPSrc            *int64  `json:"bgp_src_as,omitempty"`
-	BGPDst            *int64  `json:"bgp_dst_as,omitempty"`
-	SrcScope          string  `json:"src_scope"`
-	DstScope          string  `json:"dst_scope"`
-	SrcGeo            string  `json:"src_geo"`
-	DstGeo            string  `json:"dst_geo"`
-	SrcASN            string  `json:"src_asn"`
-	DstASN            string  `json:"dst_asn"`
-	SrcASNNumber      *uint32 `json:"src_asn_number,omitempty"`
-	SrcASNName        string  `json:"src_asn_name,omitempty"`
-	DstASNNumber      *uint32 `json:"dst_asn_number,omitempty"`
-	DstASNName        string  `json:"dst_asn_name,omitempty"`
-	SrcRep            string  `json:"src_rep"`
-	DstRep            string  `json:"dst_rep"`
+	ID                int64    `json:"id"`
+	Start             string   `json:"start"`
+	End               string   `json:"end"`
+	Exporter          string   `json:"exporter"`
+	Domain            int64    `json:"domain"`
+	Version           int      `json:"version"`
+	Src               string   `json:"src"`
+	Dst               string   `json:"dst"`
+	SrcPort           *int     `json:"src_port,omitempty"`
+	DstPort           *int     `json:"dst_port,omitempty"`
+	Proto             *int     `json:"proto,omitempty"`
+	Packets           dec      `json:"packets"`
+	Octets            dec      `json:"octets"`
+	CounterSemantics  string   `json:"counter_semantics"`
+	OctetSemantics    string   `json:"octet_semantics"`
+	FlowDirection     *int     `json:"flow_direction,omitempty"`
+	Sampled           bool     `json:"sampled"`
+	SamplingInterval  *int64   `json:"sampling_interval,omitempty"`
+	SamplingAlgorithm *int     `json:"sampling_algorithm,omitempty"`
+	ClockClamped      bool     `json:"clock_clamped"`
+	BGPSrc            *int64   `json:"bgp_src_as,omitempty"`
+	BGPDst            *int64   `json:"bgp_dst_as,omitempty"`
+	SrcScope          string   `json:"src_scope"`
+	DstScope          string   `json:"dst_scope"`
+	SrcGeo            string   `json:"src_geo"`
+	DstGeo            string   `json:"dst_geo"`
+	SrcCountry        string   `json:"src_country,omitempty"`
+	SrcRegion         string   `json:"src_region,omitempty"`
+	SrcCity           string   `json:"src_city,omitempty"`
+	SrcLat            *float64 `json:"src_lat,omitempty"`
+	SrcLon            *float64 `json:"src_lon,omitempty"`
+	DstCountry        string   `json:"dst_country,omitempty"`
+	DstRegion         string   `json:"dst_region,omitempty"`
+	DstCity           string   `json:"dst_city,omitempty"`
+	DstLat            *float64 `json:"dst_lat,omitempty"`
+	DstLon            *float64 `json:"dst_lon,omitempty"`
+	SrcASN            string   `json:"src_asn"`
+	DstASN            string   `json:"dst_asn"`
+	SrcASNNumber      *uint32  `json:"src_asn_number,omitempty"`
+	SrcASNName        string   `json:"src_asn_name,omitempty"`
+	DstASNNumber      *uint32  `json:"dst_asn_number,omitempty"`
+	DstASNName        string   `json:"dst_asn_name,omitempty"`
+	SrcRep            string   `json:"src_rep"`
+	DstRep            string   `json:"dst_rep"`
 }
 
 func flowPageJSON(page store.FlowPage) map[string]any {
@@ -1300,6 +1370,16 @@ func flowPageJSON(page store.FlowPage) map[string]any {
 			DstScope:          row.DstScope,
 			SrcGeo:            row.SrcGeo,
 			DstGeo:            row.DstGeo,
+			SrcCountry:        row.SrcCountry,
+			SrcRegion:         row.SrcRegion,
+			SrcCity:           row.SrcCity,
+			SrcLat:            row.SrcLat,
+			SrcLon:            row.SrcLon,
+			DstCountry:        row.DstCountry,
+			DstRegion:         row.DstRegion,
+			DstCity:           row.DstCity,
+			DstLat:            row.DstLat,
+			DstLon:            row.DstLon,
 			SrcASN:            row.SrcASN,
 			DstASN:            row.DstASN,
 			SrcASNNumber:      row.SrcASNNumber,
@@ -1388,17 +1468,22 @@ type talkerBody struct {
 	Octets  dec    `json:"octets"`
 	Packets dec    `json:"packets"`
 	Flows   uint64 `json:"flows"`
+	geoFields
 }
 
-func talkersJSON(t store.Talkers) map[string]any {
+func (s *Server) talkersJSON(ctx context.Context, t store.Talkers) map[string]any {
 	rows := make([]talkerBody, 0, len(t.Rows))
 	for _, row := range t.Rows {
-		rows = append(rows, talkerBody{
+		body := talkerBody{
 			Addr:    row.Addr,
 			Octets:  dec(row.Octets),
 			Packets: dec(row.Packets),
 			Flows:   row.Flows,
-		})
+		}
+		if row.Addr != "*" {
+			body.geoFields = s.lookupGeo(ctx, row.Addr)
+		}
+		rows = append(rows, body)
 	}
 	rg := rangeOf(t.Range)
 	return map[string]any{
@@ -1457,19 +1542,24 @@ type repBody struct {
 	Octets    dec    `json:"octets"`
 	Packets   dec    `json:"packets"`
 	Flows     uint64 `json:"flows"`
+	geoFields
 }
 
-func repJSON(rep store.Reputation) map[string]any {
+func (s *Server) repJSON(ctx context.Context, rep store.Reputation) map[string]any {
 	rows := make([]repBody, 0, len(rep.Rows))
 	for _, row := range rep.Rows {
-		rows = append(rows, repBody{
+		body := repBody{
 			Direction: row.Direction,
 			Addr:      row.Addr,
 			Category:  row.Category,
 			Octets:    dec(row.Octets),
 			Packets:   dec(row.Packets),
 			Flows:     row.Flows,
-		})
+		}
+		if row.Addr != "*" {
+			body.geoFields = s.lookupGeo(ctx, row.Addr)
+		}
+		rows = append(rows, body)
 	}
 	rg := rangeOf(rep.Range)
 	return map[string]any{

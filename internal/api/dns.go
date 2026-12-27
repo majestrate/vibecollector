@@ -1,6 +1,8 @@
 package api
 
 import (
+	"context"
+	"encoding/json"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -84,7 +86,7 @@ func (s *Server) handleDNSMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body := dnsRangeBody(rg)
-	body["messages"] = page.Messages
+	body["messages"] = s.dnsMessagesJSON(r.Context(), page.Messages)
 	body["next_cursor"] = next
 	writeJSON(w, http.StatusOK, body)
 }
@@ -108,7 +110,7 @@ func (s *Server) handleDNSMessage(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
 		return
 	}
-	writeJSON(w, http.StatusOK, detail)
+	writeJSON(w, http.StatusOK, s.dnsMessageJSON(r.Context(), detail))
 }
 
 func (s *Server) handleDNSNames(w http.ResponseWriter, r *http.Request) {
@@ -167,7 +169,7 @@ func (s *Server) handleDNSName(w http.ResponseWriter, r *http.Request) {
 	}
 	body := dnsRangeBody(rg)
 	body["name"] = dnshist.CanonicalName(name)
-	body["events"] = rows
+	body["events"] = s.dnsEventsJSON(r.Context(), rows)
 	writeJSON(w, http.StatusOK, body)
 }
 
@@ -191,7 +193,7 @@ func (s *Server) handleDNSClients(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body := dnsRangeBody(rg)
-	body["clients"] = rows
+	body["clients"] = s.dnsClientsJSON(r.Context(), rows)
 	writeJSON(w, http.StatusOK, body)
 }
 
@@ -226,7 +228,7 @@ func (s *Server) handleDNSFailures(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body := dnsRangeBody(rg)
-	body["failures"] = page.Failures
+	body["failures"] = s.dnsFailuresJSON(r.Context(), page.Failures)
 	body["next_cursor"] = next
 	writeJSON(w, http.StatusOK, body)
 }
@@ -271,7 +273,7 @@ func (s *Server) handleDNSAddrs(w http.ResponseWriter, r *http.Request) {
 		body["qtype"] = "AAAA"
 	}
 	body["section"] = f.Section
-	body["addrs"] = page.Addrs
+	body["addrs"] = s.dnsAddrsJSON(r.Context(), page.Addrs)
 	body["next_cursor"] = next
 	writeJSON(w, http.StatusOK, body)
 }
@@ -414,6 +416,186 @@ func parseDNSAddrFilter(q url.Values, rg dnshist.Range) (dnshist.AddrFilter, err
 		}
 	}
 	return f, nil
+}
+
+func (s *Server) dnsClientsJSON(ctx context.Context, rows []dnshist.ClientCount) []map[string]any {
+	out := make([]map[string]any, 0, len(rows))
+	for _, row := range rows {
+		item := map[string]any{
+			"addr":      row.Addr,
+			"queries":   row.Queries,
+			"last_seen": row.LastSeen,
+		}
+		addGeo(item, s.lookupGeo(ctx, row.Addr))
+		out = append(out, item)
+	}
+	return out
+}
+
+func (s *Server) dnsAddrsJSON(ctx context.Context, rows []dnshist.AddrRow) []map[string]any {
+	out := make([]map[string]any, 0, len(rows))
+	for _, row := range rows {
+		item := map[string]any{
+			"id":         row.ID,
+			"ts":         row.TS,
+			"iface":      row.Iface,
+			"message_id": row.MessageID,
+			"qname":      row.QName,
+			"name":       row.Name,
+			"rtype":      row.RType,
+			"ttl":        row.TTL,
+			"addr":       row.Addr,
+		}
+		if row.QueryMessageID != nil {
+			item["query_message_id"] = *row.QueryMessageID
+		}
+		if row.RCode != nil {
+			item["rcode"] = *row.RCode
+		}
+		addGeo(item, s.lookupGeo(ctx, row.Addr))
+		out = append(out, item)
+	}
+	return out
+}
+
+func (s *Server) dnsMessagesJSON(ctx context.Context, rows []dnshist.MessageRow) []map[string]any {
+	out := make([]map[string]any, 0, len(rows))
+	for _, row := range rows {
+		item := map[string]any{
+			"id":               row.ID,
+			"ts":               row.TS,
+			"iface":            row.Iface,
+			"proto":            row.Proto,
+			"src":              row.Src,
+			"sport":            row.Sport,
+			"dst":              row.Dst,
+			"dport":            row.Dport,
+			"dns_id":           row.DNSID,
+			"qr":               row.QR,
+			"qname":            row.QName,
+			"qtype":            row.QType,
+			"rcode":            row.RCode,
+			"query_message_id": row.QueryMessageID,
+		}
+		addPrefixedGeo(item, "src", s.lookupGeo(ctx, row.Src))
+		addPrefixedGeo(item, "dst", s.lookupGeo(ctx, row.Dst))
+		out = append(out, item)
+	}
+	return out
+}
+
+func (s *Server) dnsMessageJSON(ctx context.Context, detail dnshist.MessageDetail) map[string]any {
+	raw, err := json.Marshal(detail)
+	if err != nil {
+		return map[string]any{}
+	}
+	var item map[string]any
+	if err := json.Unmarshal(raw, &item); err != nil {
+		return map[string]any{}
+	}
+	addPrefixedGeo(item, "src", s.lookupGeo(ctx, detail.Src))
+	addPrefixedGeo(item, "dst", s.lookupGeo(ctx, detail.Dst))
+	item["answers"] = s.dnsRecordsJSON(ctx, detail.Answers)
+	item["authority"] = s.dnsRecordsJSON(ctx, detail.Authority)
+	item["additional"] = s.dnsRecordsJSON(ctx, detail.Additional)
+	return item
+}
+
+func (s *Server) dnsRecordsJSON(ctx context.Context, rows []dnshist.RecordJSON) []map[string]any {
+	out := make([]map[string]any, 0, len(rows))
+	for _, row := range rows {
+		item := map[string]any{
+			"name":  row.Name,
+			"rtype": row.RType,
+			"ttl":   row.TTL,
+			"rdata": row.RData,
+		}
+		if row.RType == "A" || row.RType == "AAAA" {
+			addGeo(item, s.lookupGeo(ctx, row.RData))
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+func (s *Server) dnsEventsJSON(ctx context.Context, rows []dnshist.NameEvent) []map[string]any {
+	out := make([]map[string]any, 0, len(rows))
+	for _, row := range rows {
+		item := map[string]any{
+			"ts":         row.TS,
+			"iface":      row.Iface,
+			"qr":         row.QR,
+			"src":        row.Src,
+			"message_id": row.MessageID,
+		}
+		if row.QType != "" {
+			item["qtype"] = row.QType
+		}
+		if row.RCode != nil {
+			item["rcode"] = *row.RCode
+		}
+		if len(row.Answers) > 0 {
+			item["answers"] = row.Answers
+		}
+		if row.QueryMessageID != nil {
+			item["query_message_id"] = *row.QueryMessageID
+		}
+		addPrefixedGeo(item, "src", s.lookupGeo(ctx, row.Src))
+		out = append(out, item)
+	}
+	return out
+}
+
+func (s *Server) dnsFailuresJSON(ctx context.Context, rows []dnshist.FailureRow) []map[string]any {
+	out := make([]map[string]any, 0, len(rows))
+	for _, row := range rows {
+		item := map[string]any{
+			"id":     row.ID,
+			"ts":     row.TS,
+			"iface":  row.Iface,
+			"reason": row.Reason,
+			"src":    row.Src,
+			"dst":    row.Dst,
+		}
+		addPrefixedGeo(item, "src", s.lookupGeo(ctx, row.Src))
+		addPrefixedGeo(item, "dst", s.lookupGeo(ctx, row.Dst))
+		out = append(out, item)
+	}
+	return out
+}
+
+func addGeo(item map[string]any, geo geoFields) {
+	item["geo"] = geo.Geo
+	if geo.Country != "" {
+		item["country"] = geo.Country
+	}
+	if geo.Region != "" {
+		item["region"] = geo.Region
+	}
+	if geo.City != "" {
+		item["city"] = geo.City
+	}
+	if geo.Lat != nil && geo.Lon != nil {
+		item["lat"] = *geo.Lat
+		item["lon"] = *geo.Lon
+	}
+}
+
+func addPrefixedGeo(item map[string]any, prefix string, geo geoFields) {
+	item[prefix+"_geo"] = geo.Geo
+	if geo.Country != "" {
+		item[prefix+"_country"] = geo.Country
+	}
+	if geo.Region != "" {
+		item[prefix+"_region"] = geo.Region
+	}
+	if geo.City != "" {
+		item[prefix+"_city"] = geo.City
+	}
+	if geo.Lat != nil && geo.Lon != nil {
+		item[prefix+"_lat"] = *geo.Lat
+		item[prefix+"_lon"] = *geo.Lon
+	}
 }
 
 func parseCIDR(text string) (netip.Prefix, error) {

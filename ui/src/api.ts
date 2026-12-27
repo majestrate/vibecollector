@@ -4,7 +4,7 @@ import { accessToken, apiPrefix, clientCreds, refreshToken } from "./session";
 
 const DATA_ROUTES = ["health", "stats", "exporters", "flows", "timeseries", "talkers", "asns", "reputation", "geo"] as const;
 
-const FILTER_KEYS = ["src", "dst", "port", "src_port", "dst_port", "proto", "exporter", "country", "asn", "reputation", "sampled"] as const;
+const FILTER_KEYS = ["src", "dst", "port", "src_port", "dst_port", "proto", "exporter", "country", "city", "region", "min_lat", "max_lat", "min_lon", "max_lon", "asn", "reputation", "sampled"] as const;
 
 /**
  * Unauthorized is a rejected REST call with status 401 after the login redirect has started.

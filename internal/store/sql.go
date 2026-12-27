@@ -67,16 +67,25 @@ type stmts struct {
 	getClientService     *sql.Stmt
 	listClientServices   *sql.Stmt
 
-	asnBackfillAddrs       *sql.Stmt
-	asnBackfillAddrsWindow *sql.Stmt
-	createASNFill          *sql.Stmt
-	dropASNFill            *sql.Stmt
-	insertASNFill          *sql.Stmt
-	updateASNSrc           *sql.Stmt
-	updateASNSrcWindow     *sql.Stmt
-	updateASNDst           *sql.Stmt
-	updateASNDstWindow     *sql.Stmt
-	insertASNNamesFromFill *sql.Stmt
+	asnBackfillAddrs         *sql.Stmt
+	asnBackfillAddrsWindow   *sql.Stmt
+	createASNFill            *sql.Stmt
+	dropASNFill              *sql.Stmt
+	insertASNFill            *sql.Stmt
+	updateASNSrc             *sql.Stmt
+	updateASNSrcWindow       *sql.Stmt
+	updateASNDst             *sql.Stmt
+	updateASNDstWindow       *sql.Stmt
+	insertASNNamesFromFill   *sql.Stmt
+	geoipBackfillAddrs       *sql.Stmt
+	geoipBackfillAddrsWindow *sql.Stmt
+	createGeoIPFill          *sql.Stmt
+	dropGeoIPFill            *sql.Stmt
+	insertGeoIPFill          *sql.Stmt
+	updateGeoIPSrc           *sql.Stmt
+	updateGeoIPSrcWindow     *sql.Stmt
+	updateGeoIPDst           *sql.Stmt
+	updateGeoIPDstWindow     *sql.Stmt
 
 	listFlows          *sql.Stmt
 	listExporters      *sql.Stmt
@@ -126,7 +135,10 @@ func deferredStatement(name string) bool {
 	case "insert_asn_fill.sql",
 		"update_asn_src.sql", "update_asn_src_window.sql",
 		"update_asn_dst.sql", "update_asn_dst_window.sql",
-		"insert_asn_names_from_fill.sql":
+		"insert_asn_names_from_fill.sql",
+		"insert_geoip_fill.sql",
+		"update_geoip_src.sql", "update_geoip_src_window.sql",
+		"update_geoip_dst.sql", "update_geoip_dst_window.sql":
 		return true
 	default:
 		return false
@@ -217,6 +229,15 @@ func prepareAll(pool *sql.DB) (*stmts, map[*sql.Stmt]string, map[string]string, 
 	prep(&s.updateASNDst, "update_asn_dst.sql")
 	prep(&s.updateASNDstWindow, "update_asn_dst_window.sql")
 	prep(&s.insertASNNamesFromFill, "insert_asn_names_from_fill.sql")
+	prep(&s.geoipBackfillAddrs, "geoip_backfill_addrs.sql")
+	prep(&s.geoipBackfillAddrsWindow, "geoip_backfill_addrs_window.sql")
+	prep(&s.createGeoIPFill, "create_geoip_fill.sql")
+	prep(&s.dropGeoIPFill, "drop_geoip_fill.sql")
+	prep(&s.insertGeoIPFill, "insert_geoip_fill.sql")
+	prep(&s.updateGeoIPSrc, "update_geoip_src.sql")
+	prep(&s.updateGeoIPSrcWindow, "update_geoip_src_window.sql")
+	prep(&s.updateGeoIPDst, "update_geoip_dst.sql")
+	prep(&s.updateGeoIPDstWindow, "update_geoip_dst_window.sql")
 	prep(&s.listExporters, "list_exporters.sql")
 	prep(&s.timeseriesRollup1m, "timeseries_rollup_1m.sql")
 	prep(&s.timeseriesRollup1h, "timeseries_rollup_1h.sql")
@@ -286,6 +307,8 @@ func (s *stmts) close() {
 		s.insertClientService, s.updateClientService, s.deleteClientService, s.getClientService, s.listClientServices,
 		s.asnBackfillAddrs, s.asnBackfillAddrsWindow, s.createASNFill, s.dropASNFill, s.insertASNFill,
 		s.updateASNSrc, s.updateASNSrcWindow, s.updateASNDst, s.updateASNDstWindow, s.insertASNNamesFromFill,
+		s.geoipBackfillAddrs, s.geoipBackfillAddrsWindow, s.createGeoIPFill, s.dropGeoIPFill, s.insertGeoIPFill,
+		s.updateGeoIPSrc, s.updateGeoIPSrcWindow, s.updateGeoIPDst, s.updateGeoIPDstWindow,
 		s.listExporters, s.timeseriesRollup1m, s.timeseriesRollup1h,
 		s.talkersRollup, s.talkersOther,
 		s.asnsRollup, s.repRollup, s.repOther,

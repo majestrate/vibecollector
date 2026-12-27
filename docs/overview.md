@@ -36,7 +36,7 @@ VibeCollector can attach three kinds of context to an address:
 
 Those lookups share one enrichment interface. Reputation ships as a stub that adds no annotation and makes no outbound request. GeoIP reads the local GeoLite2 City IPv4 and IPv6 databases when those files are present. A missing city file leaves that address family without a location. Both files missing leaves GeoIP unconfigured. ASN reads a local IPtoASN database when that file is present. A missing file leaves ASN unconfigured. A provider that has no answer, or that fails, leaves the flow in the database and records that outcome.
 
-Addresses that are not globally routable — private, loopback, link-local, multicast, and Yggdrasil `200::/7` — are classified on the collector. They are not sent to providers. The flow table shows that classification next to the address. Yggdrasil is scope `yggdrasil`. The flow table also labels an address inside `200::/7` as `yggdrasil` when the stored scope is still `global`. The global-unicast prefix `2000::/3` stays global.
+Addresses that are not globally routable — private, loopback, link-local, multicast, and Yggdrasil `200::/7` — are classified on the collector. They are not sent to providers. The flow table shows that classification next to the address, and it shows the stored GeoIP place when the outcome is `value`. Yggdrasil is scope `yggdrasil`. The flow table also labels an address inside `200::/7` as `yggdrasil` when the stored scope is still `global`. The global-unicast prefix `2000::/3` stays global.
 
 ICMP and ICMPv6 have no transport ports. When the export carries the ICMP type and code, that pair is stored in the destination port. The flow table shows a non-zero value as type.code. A flow whose protocol is 0 stays protocol 0.
 
@@ -44,7 +44,7 @@ Lookup results are cached in memory. GeoIP and ASN change slowly. Reputation cha
 
 ## What the UI is for
 
-The web UI is a React application for exploring the collected data. Every view uses the same time range, so a day you select is the same day in every view. Flow views also share the same filters. The DNS page uses that range and its own DNS filters. The range control includes a calendar day. Day boundaries default to UTC, and you can display another timezone.
+The web UI is a React application for exploring the collected data. Every view uses the same time range, so a day you select is the same day in every view. Flow views also share the same filters, including country, city, region, and latitude and longitude bounds. The DNS page uses that range and its own DNS filters. The range control includes a calendar day. Day boundaries default to UTC, and you can display another timezone.
 
 The views are:
 
@@ -57,7 +57,7 @@ The views are:
 - a spherical globe
 - captured DNS queries and responses
 
-The map and the globe draw the same geographic aggregate. World geometry ships with the UI. Neither view contacts a tile service. Flows, traffic, top talkers, ASN, and reputation read the database as well. The DNS page uses the same time range and reads the DNS history file. It lists messages, names, clients, parse failures, capture sessions, and A or AAAA records inside a CIDR. DS and DNSKEY records are stored with their presentation rdata: key tag, algorithm, digest type, and digest for DS, and flags, protocol, algorithm, and public key for DNSKEY. Message, address, and failure lists page with the same encrypted `cursor` and `next_cursor` fields as the flow table. Flow filters on the bar are not applied to DNS.
+The map and the globe draw the same geographic aggregate. World geometry ships with the UI. Neither view contacts a tile service. Flows, traffic, top talkers, ASN, and reputation read the database as well. The DNS page uses the same time range and reads the DNS history file. It lists messages, names, clients, parse failures, capture sessions, and A or AAAA records inside a CIDR. Address rows on that page show a query-time GeoIP annotation. Top talkers, reputation hits, and the exporter strip do the same. DS and DNSKEY records are stored with their presentation rdata: key tag, algorithm, digest type, and digest for DS, and flags, protocol, algorithm, and public key for DNSKEY. Message, address, and failure lists page with the same encrypted `cursor` and `next_cursor` fields as the flow table. Flow filters on the bar are not applied to DNS.
 
 The daemon serves the API behind these views. A production install also serves the built UI from the daemon. During development the UI runs through pnpm and talks to that API.
 

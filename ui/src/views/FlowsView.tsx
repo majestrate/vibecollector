@@ -1,5 +1,6 @@
 import { useState, type ReactElement } from "react";
 import { storeASNBackfill, storedASNText, useASNBackfill, type ASNHit } from "../asn";
+import { geoText, storeGeoIPBackfill } from "../geoip";
 import { useFilters } from "../filters";
 import { formatInZone } from "../filters";
 import { protocolText, serviceLabel, useFlowLabels } from "../netdb";
@@ -18,6 +19,18 @@ interface FlowRow {
   dst_scope?: string;
   src_asn?: string;
   dst_asn?: string;
+  src_geo?: string;
+  dst_geo?: string;
+  src_country?: string;
+  src_region?: string;
+  src_city?: string;
+  src_lat?: number;
+  src_lon?: number;
+  dst_country?: string;
+  dst_region?: string;
+  dst_city?: string;
+  dst_lat?: number;
+  dst_lon?: number;
   src_asn_number?: number;
   src_asn_name?: string;
   dst_asn_number?: number;
@@ -63,6 +76,21 @@ export function FlowsView(): ReactElement {
   const asnLabels = useASNBackfill(flows);
   const [backfillNote, setBackfillNote] = useState("");
   const [backfillBusy, setBackfillBusy] = useState(false);
+  const [geoNote, setGeoNote] = useState("");
+  const [geoBusy, setGeoBusy] = useState(false);
+
+  async function storeMissingGeo(): Promise<void> {
+    setGeoBusy(true);
+    try {
+      const result = await storeGeoIPBackfill(filters.start, filters.end);
+      setGeoNote(result.message);
+      if (result.ok) bumpQueries();
+    } catch {
+      setGeoNote("GeoIP backfill failed.");
+    } finally {
+      setGeoBusy(false);
+    }
+  }
 
   async function storeMissing(): Promise<void> {
     setBackfillBusy(true);
@@ -100,8 +128,12 @@ export function FlowsView(): ReactElement {
         <button type="button" onClick={() => void storeMissing()} disabled={backfillBusy}>
           Store missing ASN
         </button>
+        <button type="button" onClick={() => void storeMissingGeo()} disabled={geoBusy}>
+          Store missing GeoIP
+        </button>
       </div>
       {backfillNote ? <p className="note">{backfillNote}</p> : null}
+      {geoNote ? <p className="note">{geoNote}</p> : null}
       <QueryBody loading={query.loading} error={query.error}>
         {query.data?.truncated ? <p>raw_available_from {query.data.raw_available_from}</p> : null}
         <table>
@@ -126,10 +158,10 @@ export function FlowsView(): ReactElement {
                 <tr key={String(flow.id)}>
                   <td>{wall(flow.start, filters.tz)}</td>
                   <td>
-                    <Address addr={flow.src} scope={flow.src_scope} asn={endpointASN(flow.src_asn, flow.src_asn_number, flow.src_asn_name, asnLabels.get(flow.src))} />
+                    <Address addr={flow.src} scope={flow.src_scope} asn={endpointASN(flow.src_asn, flow.src_asn_number, flow.src_asn_name, asnLabels.get(flow.src))} geo={geoText(flow.src_geo, flow.src_country, flow.src_region, flow.src_city, flow.src_lat, flow.src_lon)} />
                   </td>
                   <td>
-                    <Address addr={flow.dst} scope={flow.dst_scope} asn={endpointASN(flow.dst_asn, flow.dst_asn_number, flow.dst_asn_name, asnLabels.get(flow.dst))} />
+                    <Address addr={flow.dst} scope={flow.dst_scope} asn={endpointASN(flow.dst_asn, flow.dst_asn_number, flow.dst_asn_name, asnLabels.get(flow.dst))} geo={geoText(flow.dst_geo, flow.dst_country, flow.dst_region, flow.dst_city, flow.dst_lat, flow.dst_lon)} />
                   </td>
                   <td>
                     {portText(
@@ -175,7 +207,7 @@ export function FlowsView(): ReactElement {
  * An address inside 200::/7 is labeled yggdrasil even when the stored scope
  * is still global.
  */
-function Address({ addr, scope, asn }: { addr: string; scope?: string; asn: string }): ReactElement {
+function Address({ addr, scope, asn, geo }: { addr: string; scope?: string; asn: string; geo: string }): ReactElement {
   const label = addressScope(addr, scope);
   return (
     <>
@@ -190,6 +222,12 @@ function Address({ addr, scope, asn }: { addr: string; scope?: string; asn: stri
         <>
           {" "}
           <span className="badge">{asn}</span>
+        </>
+      ) : null}
+      {geo ? (
+        <>
+          {" "}
+          <span className="badge">{geo}</span>
         </>
       ) : null}
     </>

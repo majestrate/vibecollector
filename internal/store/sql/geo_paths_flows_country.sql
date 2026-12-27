@@ -50,6 +50,11 @@ FROM (
   AND (? = ''
     OR (? = 1 AND (instr(IFNULL(src_rep_category, ''), ?) > 0 OR instr(IFNULL(dst_rep_category, ''), ?) > 0))
     OR (? = 0 AND ((src_rep_outcome = 'value' AND src_rep_category = ?) OR (dst_rep_outcome = 'value' AND dst_rep_category = ?))))
+  AND (? = '' OR src_city = ? OR dst_city = ?)
+  AND (? = '' OR src_region = ? OR dst_region = ?)
+  AND (? = 0
+    OR (src_lat IS NOT NULL AND src_lon IS NOT NULL AND (? = 0 OR src_lat >= ?) AND (? = 0 OR src_lat <= ?) AND (? = 0 OR src_lon >= ?) AND (? = 0 OR src_lon <= ?))
+    OR (dst_lat IS NOT NULL AND dst_lon IS NOT NULL AND (? = 0 OR dst_lat >= ?) AND (? = 0 OR dst_lat <= ?) AND (? = 0 OR dst_lon >= ?) AND (? = 0 OR dst_lon <= ?)))
   AND (? < 0 OR sampled = ?)
 ) WHERE src_key IS NOT NULL AND dst_key IS NOT NULL
   AND (? = '' OR src_country = ? OR dst_country = ?)

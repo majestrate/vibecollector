@@ -1505,6 +1505,12 @@ export interface Filters {
   proto?: string;
   exporter?: string;
   country?: string;
+  city?: string;
+  region?: string;
+  min_lat?: string;
+  max_lat?: string;
+  min_lon?: string;
+  max_lon?: string;
   asn?: string;
   reputation?: string;
   sampled?: "true" | "false";
@@ -2330,6 +2336,8 @@ func (s Stub) Lookup(context.Context, netip.Addr) Result {
 
 `Open` builds an in-memory map from ASN to the prefixes in the file. `GET {prefix}/asn?ip=` reads one address and returns the number, organization, and stored prefix. `GET {prefix}/asn?number=` lists those prefixes, not every host address inside them. `POST {prefix}/asn-backfill` writes missing ASN outcomes onto stored flows. `start` and `end` limit that write; omitting both covers every stored flow. It does not change a row whose outcome is `value` or `skipped`, it stores a non-global address as `skipped`, and it does not rebuild `asn_1m`. The flow payload includes `src_asn_number` and `src_asn_name` when the stored outcome is `value`. The flow table calls the address lookup for `not_configured`, `no_data`, and `error` on a global address. A missing file makes those routes return `not_configured` and write nothing. The same open database serves enrichment and these routes. Close it after HTTP has stopped.
 
+`GET {prefix}/geoip?ip=` reads one address from the open city databases and returns country, region, city, and coordinates when the outcome is `value`. A non-global address is `skipped`. `POST {prefix}/geoip-backfill` writes missing GeoIP outcomes onto stored flows, one page of addresses per call. It uses the same window rule as ASN backfill, leaves `value` and `skipped` rows unchanged, stores a non-global address as `skipped`, and does not rebuild `geo_country_5m` or `geo_path_5m`. Addresses are ordered by the stored address text. `limit` defaults to 100 and cannot exceed 500. The keyset inside the cursor is that last address. The API seals it with the same ChaCha20-Poly1305 secret as the flow cursor, under the AAD `geoip.backfill`. Pass `next_cursor` back as `cursor`. An empty `next_cursor` means there is no next page. The flow table follows that cursor until the current range is done. The flow payload includes the stored country, region, city, and coordinates when those columns are set. Talkers, reputation, exporters, and DNS address rows look up GeoIP at query time because those rows do not store a GeoIP outcome. A missing city database makes the lookup and backfill routes return `not_configured`. The same open databases serve enrichment and these routes. Close them after HTTP has stopped.
+
 Order for each endpoint:
 
 1. `Classify`. If the scope is not `global`, set all three outcomes to `skipped` and do not call providers.
@@ -2661,6 +2669,8 @@ Protocol and service names are the write exception. Each registered OAuth client
 | `GET /api/v1/asns` | ASN view | `asn_1m`, `asn_names`, or `flows` |
 | `GET /api/v1/reputation` | reputation view | `rep_1m`, or `flows` |
 | `GET /api/v1/geo` | **map and globe** | `geo_country_5m`, `geo_path_5m`, or `flows` |
+| `GET /api/v1/geoip` | one address lookup | local city databases |
+| `POST /api/v1/geoip-backfill` | flow table | `flows` |
 | `GET`/`POST /api/v1/protocols` | this client's protocol additions | `client_protocol` |
 | `GET`/`PUT`/`DELETE /api/v1/protocols/{name}` | one protocol addition | `client_protocol` |
 | `GET /api/v1/protocol` | host protocols, then this client's rows | host file and `client_protocol` |
@@ -2682,6 +2692,9 @@ The protocol and service routes do not take the flow filter parameters below. Th
 | `proto` | IP protocol number |
 | `exporter` | Exporter IP |
 | `country` | ISO alpha-2, either end |
+| `city` | Stored city, either end. Native on flows. Unsupported on every rollup route |
+| `region` | Stored region, either end. Native on flows. Unsupported on every rollup route |
+| `min_lat`, `max_lat`, `min_lon`, `max_lon` | Inclusive coordinate bounds in decimal degrees. A flow matches when either end has coordinates inside every bound that is set. Native on flows. Unsupported on every rollup route |
 | `asn` | Enriched ASN, or export BGP AS when the enriched outcome is not `value` |
 | `reputation` | On `flows`, category substring, either end, case-sensitive. On the reputation rollup, category equality |
 | `sampled` | `true` or `false` |
@@ -2695,17 +2708,17 @@ A filter is native when the rollup's primary key can express it. Any other activ
 
 | Route | Native filters | Unsupported examples |
 | --- | --- | --- |
-| `/api/v1/timeseries` | `exporter`, `proto` (`ip_proto`, with `-1` for "no protocol"), `sampled` | `src`, `dst`, `port`, `src_port`, `dst_port`, `country`, `asn`, `reputation` |
-| `/api/v1/talkers` | `by`. An address filter is native only when it is `src` and `by=src`, or `dst` and `by=dst`, and it is equality on `addr` | `port`, `src_port`, `dst_port`, `proto`, `exporter`, `country`, `asn`, `reputation`, `sampled`, the opposite address, both addresses |
-| `/api/v1/asns` | `asn` | `src`, `dst`, `port`, `src_port`, `dst_port`, `proto`, `exporter`, `country`, `reputation`, `sampled` |
-| `/api/v1/reputation` | `reputation` as category equality on `rep_1m`. A value that matches no category is an empty rollup, not a raw scan | `src`, `dst`, `port`, `src_port`, `dst_port`, `proto`, `exporter`, `country`, `asn`, `sampled` |
-| `/api/v1/geo` | `country` (country rows, and paths with that country on either end) | `src`, `dst`, `port`, `src_port`, `dst_port`, `proto`, `exporter`, `asn`, `reputation`, `sampled` |
+| `/api/v1/timeseries` | `exporter`, `proto` (`ip_proto`, with `-1` for "no protocol"), `sampled` | `src`, `dst`, `port`, `src_port`, `dst_port`, `country`, `city`, `region`, `min_lat`, `max_lat`, `min_lon`, `max_lon`, `asn`, `reputation` |
+| `/api/v1/talkers` | `by`. An address filter is native only when it is `src` and `by=src`, or `dst` and `by=dst`, and it is equality on `addr` | `port`, `src_port`, `dst_port`, `proto`, `exporter`, `country`, `city`, `region`, `min_lat`, `max_lat`, `min_lon`, `max_lon`, `asn`, `reputation`, `sampled`, the opposite address, both addresses |
+| `/api/v1/asns` | `asn` | `src`, `dst`, `port`, `src_port`, `dst_port`, `proto`, `exporter`, `country`, `city`, `region`, `min_lat`, `max_lat`, `min_lon`, `max_lon`, `reputation`, `sampled` |
+| `/api/v1/reputation` | `reputation` as category equality on `rep_1m`. A value that matches no category is an empty rollup, not a raw scan | `src`, `dst`, `port`, `src_port`, `dst_port`, `proto`, `exporter`, `country`, `city`, `region`, `min_lat`, `max_lat`, `min_lon`, `max_lon`, `asn`, `sampled` |
+| `/api/v1/geo` | `country` (country rows, and paths with that country on either end) | `src`, `dst`, `port`, `src_port`, `dst_port`, `proto`, `exporter`, `city`, `region`, `min_lat`, `max_lat`, `min_lon`, `max_lon`, `asn`, `reputation`, `sampled` |
 
 `port`, `src_port`, and `dst_port` are unsupported on every rollup route, including when more than one of them is set. The flows fallback and `/api/v1/flows` bind all three. `/api/v1/flows` always reads `flows`. Every common filter is native there, and `reputation` is a substring. Substring match is not a reason for `/api/v1/reputation` to scan flows.
 
 If a rollup route has no unsupported filter, it reads the rollup and sets `source` to `"rollup"`. Sampled and unsampled traffic stay in separate series.
 
-If any unsupported filter is set and the entire `[start, end)` has `start >= raw_available_from` (`now - raw_retention`), the route aggregates eligible `flows` in that window and sets `source` to `"flows"`. The scan uses `idx_flows_start`, or the matching equality index when src, dst, exporter, protocol, port, country, or ASN is set. Each of those filters has its own prepared statement so the bound equality can use that index. Parameters are bound. `QueryContext` is canceled at 5 seconds. On cancel the response is **503** `{"error":"query_timeout"}`. It is not a partial body and it is not the unfiltered rollup. The flows fallback applies the same eligibility rule as the writer: `total` and `l4_payload` do not enter the summed octets.
+If any unsupported filter is set and the entire `[start, end)` has `start >= raw_available_from` (`now - raw_retention`), the route aggregates eligible `flows` in that window and sets `source` to `"flows"`. The scan uses `idx_flows_start`, or the matching equality index when src, dst, exporter, protocol, port, country, city, or ASN is set. Each of those filters has its own prepared statement so the bound equality can use that index. Parameters are bound. `QueryContext` is canceled at 5 seconds. On cancel the response is **503** `{"error":"query_timeout"}`. It is not a partial body and it is not the unfiltered rollup. The flows fallback applies the same eligibility rule as the writer: `total` and `l4_payload` do not enter the summed octets.
 
 If any unsupported filter is set and `start < raw_available_from`, the response is **400**:
 
@@ -2747,7 +2760,7 @@ The route does not drop the filter and serve the rollup. Long-range filtered cha
 }
 ```
 
-`/api/v1/flows`. Outcome strings are `not_configured`, `no_data`, `error`, `value`, or `skipped`. `bgp_src_as` and `bgp_dst_as` are present when the export carried them. The top-level `start`, `end`, `tz`, and `boundary_adjusted` are the query range, the same four fields every other range response echoes. Each flow's `start` and `end` are that flow's times. The keyset inside the cursor is `fmt.Sprintf("%d,%d", flow_start_ms, id)`. The API seals that text with ChaCha20-Poly1305 using the 32-byte secret stored in `api_secret`. `next_cursor` is `base64.RawURLEncoding` of nonce || ciphertext || tag. DNS message, address, and failure lists use the same cursor fields. Their keyset is `fmt.Sprintf("%d,%d", ts_ms, id)`, and those lists stay newest first.
+`/api/v1/flows`. Outcome strings are `not_configured`, `no_data`, `error`, `value`, or `skipped`. `bgp_src_as` and `bgp_dst_as` are present when the export carried them. The top-level `start`, `end`, `tz`, and `boundary_adjusted` are the query range, the same four fields every other range response echoes. Each flow's `start` and `end` are that flow's times. The keyset inside the cursor is `fmt.Sprintf("%d,%d", flow_start_ms, id)`. The API seals that text with ChaCha20-Poly1305 using the 32-byte secret stored in `api_secret`. `next_cursor` is `base64.RawURLEncoding` of nonce || ciphertext || tag. DNS message, address, and failure lists use the same cursor fields. Their keyset is `fmt.Sprintf("%d,%d", ts_ms, id)`, and those lists stay newest first. GeoIP backfill uses the same sealed cursor fields. Its keyset is the last stored address text on that page, and the AAD is `geoip.backfill`.
 
 ```json
 {

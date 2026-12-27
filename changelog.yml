@@ -1,5 +1,5 @@
 - semver: "0.1.1-1"
-  date: "2026-12-27T18:58:19Z"
+  date: "2026-12-27T19:38:42Z"
   packager: "Jeff Becker <jeff@llarp.net>"
   deb:
     urgency: medium
@@ -17,6 +17,10 @@
     - note: "Store DNS DS and DNSKEY records with presentation rdata, and accept those names in the qtype filter."
     - note: "Look up country, region, city, and coordinates from the local GeoLite2 City IPv4 and IPv6 databases."
     - note: "Download those city databases with the IPtoASN database, and identify the fetcher with the package version and repository URL."
+    - note: "Show stored GeoIP city, region, and coordinates on flow rows, and filter flows by city, region, and latitude and longitude bounds."
+    - note: "Look up GeoIP at query time for talkers, reputation hits, exporters, and DNS address rows."
+    - note: "Add GET /api/v1/geoip and POST /api/v1/geoip-backfill, and let the flow table store missing GeoIP for the current range."
+    - note: "Keep each exporter strip row distinct when one address reports more than one NetFlow version."
 - semver: "0.1.0-1"
   date: "2026-12-27T16:09:24Z"
   packager: "Jeff Becker <jeff@llarp.net>"

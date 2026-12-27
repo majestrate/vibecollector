@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent, type ReactElement } from "react";
 import { formatInZone, useFilters } from "../filters";
 import { getJSON } from "../geo/fetch";
+import { geoText } from "../geoip";
 import { asText, QueryBody, useGET, useRefresh } from "../query";
 
 type Tab = "messages" | "names" | "clients" | "addrs" | "failures" | "sessions";
@@ -20,6 +21,18 @@ interface MessageRow {
   qname: string;
   qtype: string;
   query_message_id?: number | string | null;
+  src_geo?: string;
+  src_country?: string;
+  src_region?: string;
+  src_city?: string;
+  src_lat?: number;
+  src_lon?: number;
+  dst_geo?: string;
+  dst_country?: string;
+  dst_region?: string;
+  dst_city?: string;
+  dst_lat?: number;
+  dst_lon?: number;
 }
 
 interface MessagePage {
@@ -44,12 +57,24 @@ interface NameEvent {
   src: string;
   answers?: string[];
   message_id: number | string;
+  src_geo?: string;
+  src_country?: string;
+  src_region?: string;
+  src_city?: string;
+  src_lat?: number;
+  src_lon?: number;
 }
 
 interface ClientCount {
   addr: string;
   queries: number | string;
   last_seen: string;
+  geo?: string;
+  country?: string;
+  region?: string;
+  city?: string;
+  lat?: number;
+  lon?: number;
 }
 
 interface FailureRow {
@@ -59,6 +84,18 @@ interface FailureRow {
   reason: string;
   src: string;
   dst: string;
+  src_geo?: string;
+  src_country?: string;
+  src_region?: string;
+  src_city?: string;
+  src_lat?: number;
+  src_lon?: number;
+  dst_geo?: string;
+  dst_country?: string;
+  dst_region?: string;
+  dst_city?: string;
+  dst_lat?: number;
+  dst_lon?: number;
 }
 
 interface AddrRow {
@@ -72,6 +109,12 @@ interface AddrRow {
   ttl: number | string;
   addr: string;
   rcode?: string | null;
+  geo?: string;
+  country?: string;
+  region?: string;
+  city?: string;
+  lat?: number;
+  lon?: number;
 }
 
 interface SessionRow {
@@ -95,6 +138,12 @@ interface RecordJSON {
   rtype: string;
   ttl: number | string;
   rdata: string;
+  geo?: string;
+  country?: string;
+  region?: string;
+  city?: string;
+  lat?: number;
+  lon?: number;
 }
 
 interface MessageDetail {
@@ -114,6 +163,18 @@ interface MessageDetail {
   answers: RecordJSON[];
   authority: RecordJSON[];
   additional: RecordJSON[];
+  src_geo?: string;
+  src_country?: string;
+  src_region?: string;
+  src_city?: string;
+  src_lat?: number;
+  src_lon?: number;
+  dst_geo?: string;
+  dst_country?: string;
+  dst_region?: string;
+  dst_city?: string;
+  dst_lat?: number;
+  dst_lon?: number;
 }
 
 interface Draft {
@@ -356,7 +417,9 @@ function MessagesTab({
                 <th>Iface</th>
                 <th>Proto</th>
                 <th>Source</th>
+                <th>Source GeoIP</th>
                 <th>Destination</th>
+                <th>Destination GeoIP</th>
                 <th>QR</th>
                 <th>Name</th>
                 <th>Type</th>
@@ -376,9 +439,11 @@ function MessagesTab({
                   <td>
                     {row.src}:{asText(row.sport)}
                   </td>
+                  <td>{geoText(row.src_geo, row.src_country, row.src_region, row.src_city, row.src_lat, row.src_lon)}</td>
                   <td>
                     {row.dst}:{asText(row.dport)}
                   </td>
+                  <td>{geoText(row.dst_geo, row.dst_country, row.dst_region, row.dst_city, row.dst_lat, row.dst_lon)}</td>
                   <td>{row.qr}</td>
                   <td>{row.qname}</td>
                   <td>{row.qtype}</td>
@@ -483,6 +548,7 @@ function NameHistory({ name, tz }: { name: string; tz: string }): ReactElement {
                 <th>Type</th>
                 <th>RCODE</th>
                 <th>Source</th>
+                <th>Source GeoIP</th>
                 <th>Answers</th>
               </tr>
             </thead>
@@ -495,6 +561,7 @@ function NameHistory({ name, tz }: { name: string; tz: string }): ReactElement {
                   <td>{row.qtype ?? ""}</td>
                   <td>{row.rcode ?? ""}</td>
                   <td>{row.src}</td>
+                  <td>{geoText(row.src_geo, row.src_country, row.src_region, row.src_city, row.src_lat, row.src_lon)}</td>
                   <td>{(row.answers ?? []).join(", ")}</td>
                 </tr>
               ))}
@@ -521,6 +588,7 @@ function ClientsTab({ applied, tz }: { applied: Draft; tz: string }): ReactEleme
           <thead>
             <tr>
               <th>Client</th>
+              <th>GeoIP</th>
               <th>Queries</th>
               <th>Last seen</th>
             </tr>
@@ -529,6 +597,7 @@ function ClientsTab({ applied, tz }: { applied: Draft; tz: string }): ReactEleme
             {rows.map((row) => (
               <tr key={row.addr}>
                 <td>{row.addr}</td>
+                <td>{geoText(row.geo, row.country, row.region, row.city, row.lat, row.lon)}</td>
                 <td>{asText(row.queries)}</td>
                 <td>{wall(row.last_seen, tz)}</td>
               </tr>
@@ -587,6 +656,7 @@ function AddrsTab({
               <th>Name</th>
               <th>Type</th>
               <th>Address</th>
+              <th>GeoIP</th>
               <th>TTL</th>
               <th>RCODE</th>
             </tr>
@@ -604,6 +674,7 @@ function AddrsTab({
                 <td>{row.name}</td>
                 <td>{row.rtype}</td>
                 <td>{row.addr}</td>
+                <td>{geoText(row.geo, row.country, row.region, row.city, row.lat, row.lon)}</td>
                 <td>{asText(row.ttl)}</td>
                 <td>{row.rcode ?? ""}</td>
               </tr>
@@ -650,7 +721,9 @@ function FailuresTab({
               <th>Time</th>
               <th>Iface</th>
               <th>Source</th>
+              <th>Source GeoIP</th>
               <th>Destination</th>
+              <th>Destination GeoIP</th>
               <th>Reason</th>
             </tr>
           </thead>
@@ -660,7 +733,9 @@ function FailuresTab({
                 <td>{wall(row.ts, tz)}</td>
                 <td>{row.iface}</td>
                 <td>{row.src}</td>
+                <td>{geoText(row.src_geo, row.src_country, row.src_region, row.src_city, row.src_lat, row.src_lon)}</td>
                 <td>{row.dst}</td>
+                <td>{geoText(row.dst_geo, row.dst_country, row.dst_region, row.dst_city, row.dst_lat, row.dst_lon)}</td>
                 <td>{row.reason}</td>
               </tr>
             ))}
@@ -748,15 +823,17 @@ function MessageDetailPanel({ id, tz }: { id: string; tz: string }): ReactElemen
         {detail ? (
           <>
             <p className="note">
-              {wall(detail.ts, tz)} {detail.iface} {detail.proto} {detail.src}:{asText(detail.sport)} → {detail.dst}:
-              {asText(detail.dport)} {detail.qr} id {asText(detail.dns_id)}
+              {wall(detail.ts, tz)} {detail.iface} {detail.proto} {detail.src}:{asText(detail.sport)}
+              {geoSuffix(detail.src_geo, detail.src_country, detail.src_region, detail.src_city, detail.src_lat, detail.src_lon)} → {detail.dst}:
+              {asText(detail.dport)}
+              {geoSuffix(detail.dst_geo, detail.dst_country, detail.dst_region, detail.dst_city, detail.dst_lat, detail.dst_lon)} {detail.qr} id {asText(detail.dns_id)}
               {detail.rcode ? ` ${detail.rcode}` : ""}
               {detail.query_message_id ? ` query ${asText(detail.query_message_id)}` : ""}
             </p>
-            <RecordTable title="Questions" rows={detail.questions.map((q) => ({ name: q.name, rtype: q.qtype, ttl: "", rdata: asText(q.qclass) }))} />
-            <RecordTable title="Answers" rows={detail.answers} />
-            <RecordTable title="Authority" rows={detail.authority} />
-            <RecordTable title="Additional" rows={detail.additional} />
+            <RecordTable title="Questions" rows={detail.questions.map((q) => ({ name: q.name, rtype: q.qtype, ttl: "", rdata: asText(q.qclass), geo: "" }))} />
+            <RecordTable title="Answers" rows={detail.answers.map(recordRow)} />
+            <RecordTable title="Authority" rows={detail.authority.map(recordRow)} />
+            <RecordTable title="Additional" rows={detail.additional.map(recordRow)} />
           </>
         ) : null}
       </QueryBody>
@@ -769,7 +846,7 @@ function RecordTable({
   rows,
 }: {
   title: string;
-  rows: { name: string; rtype: string; ttl: number | string; rdata: string }[];
+  rows: { name: string; rtype: string; ttl: number | string; rdata: string; geo: string }[];
 }): ReactElement | null {
   if (rows.length === 0) return null;
   return (
@@ -782,6 +859,7 @@ function RecordTable({
             <th>Type</th>
             <th>TTL</th>
             <th>Data</th>
+            <th>GeoIP</th>
           </tr>
         </thead>
         <tbody>
@@ -791,12 +869,35 @@ function RecordTable({
               <td>{row.rtype}</td>
               <td>{asText(row.ttl)}</td>
               <td>{row.rdata}</td>
+              <td>{row.geo}</td>
             </tr>
           ))}
         </tbody>
       </table>
     </>
   );
+}
+
+function recordRow(row: RecordJSON): { name: string; rtype: string; ttl: number | string; rdata: string; geo: string } {
+  return {
+    name: row.name,
+    rtype: row.rtype,
+    ttl: row.ttl,
+    rdata: row.rdata,
+    geo: geoText(row.geo, row.country, row.region, row.city, row.lat, row.lon),
+  };
+}
+
+function geoSuffix(
+  outcome: string | undefined,
+  country: string | undefined,
+  region: string | undefined,
+  city: string | undefined,
+  lat: number | undefined,
+  lon: number | undefined,
+): string {
+  const text = geoText(outcome, country, region, city, lat, lon);
+  return text ? ` ${text}` : "";
 }
 
 function wall(utc: string, tz: string): string {

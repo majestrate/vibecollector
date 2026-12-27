@@ -27,6 +27,9 @@ func TestSealCursorRoundTrip(t *testing.T) {
 	if _, err := openCursor(key, cursorAADMessages, token); err == nil {
 		t.Fatal("flows cursor opened as a DNS cursor")
 	}
+	if _, err := openCursor(key, cursorAADGeoIPBackfill, token); err == nil {
+		t.Fatal("flows cursor opened as a GeoIP backfill cursor")
+	}
 	if _, err := openCursor(key, cursorAADFlows, token+"x"); err == nil {
 		t.Fatal("tampered cursor opened")
 	}

@@ -24,6 +24,9 @@ import (
 // rollup route. The flows fallback and the flows route bind all three.
 // Reputation on the reputation route is category equality. On the flows
 // route the same string is a case-sensitive substring. There is no second flag.
+// Country, City, and Region match either end. MinLat, MaxLat, MinLon, and MaxLon
+// keep a flow when either end has both coordinates inside the set bounds.
+// City, Region, and a coordinate bound are unsupported on every rollup route.
 // IntervalN and IntervalUnit quantize timeseries samples. Other routes ignore
 // them. A zero N with an empty unit keeps the native grain.
 // MovingAverage replaces each quantized bucket with the rounded mean of the
@@ -42,6 +45,12 @@ type Filter struct {
 	Proto      *uint8
 	Exporter   *netip.Addr
 	Country    *string
+	City       *string
+	Region     *string
+	MinLat     *float64
+	MaxLat     *float64
+	MinLon     *float64
+	MaxLon     *float64
 	ASN        *uint32
 	Reputation *string
 	Sampled    *bool
@@ -179,6 +188,14 @@ type FlowRow struct {
 	BGPSrcAS, BGPDstAS *int64
 	SrcScope, DstScope string
 	SrcGeo, DstGeo     string
+	SrcCountry         string
+	SrcRegion          string
+	SrcCity            string
+	SrcLat, SrcLon     *float64
+	DstCountry         string
+	DstRegion          string
+	DstCity            string
+	DstLat, DstLon     *float64
 	SrcASN, DstASN     string
 	SrcASNNumber       *uint32
 	DstASNNumber       *uint32
@@ -721,12 +738,16 @@ func portSet(f Filter) bool {
 	return f.Port != nil || f.SrcPort != nil || f.DstPort != nil
 }
 
+func geoPlaceFilter(f Filter) bool {
+	return f.City != nil || f.Region != nil || f.MinLat != nil || f.MaxLat != nil || f.MinLon != nil || f.MaxLon != nil
+}
+
 func timeseriesUnsupported(f Filter) bool {
-	return f.Src != nil || f.Dst != nil || portSet(f) || f.Country != nil || f.ASN != nil || f.Reputation != nil
+	return f.Src != nil || f.Dst != nil || portSet(f) || f.Country != nil || geoPlaceFilter(f) || f.ASN != nil || f.Reputation != nil
 }
 
 func talkersUnsupported(f Filter) bool {
-	if portSet(f) || f.Proto != nil || f.noProtocol || f.Exporter != nil || f.Country != nil || f.ASN != nil || f.Reputation != nil || f.Sampled != nil {
+	if portSet(f) || f.Proto != nil || f.noProtocol || f.Exporter != nil || f.Country != nil || geoPlaceFilter(f) || f.ASN != nil || f.Reputation != nil || f.Sampled != nil {
 		return true
 	}
 	by := f.By
@@ -746,15 +767,15 @@ func talkersUnsupported(f Filter) bool {
 }
 
 func asnsUnsupported(f Filter) bool {
-	return f.Src != nil || f.Dst != nil || portSet(f) || f.Proto != nil || f.noProtocol || f.Exporter != nil || f.Country != nil || f.Reputation != nil || f.Sampled != nil
+	return f.Src != nil || f.Dst != nil || portSet(f) || f.Proto != nil || f.noProtocol || f.Exporter != nil || f.Country != nil || geoPlaceFilter(f) || f.Reputation != nil || f.Sampled != nil
 }
 
 func repUnsupported(f Filter) bool {
-	return f.Src != nil || f.Dst != nil || portSet(f) || f.Proto != nil || f.noProtocol || f.Exporter != nil || f.Country != nil || f.ASN != nil || f.Sampled != nil
+	return f.Src != nil || f.Dst != nil || portSet(f) || f.Proto != nil || f.noProtocol || f.Exporter != nil || f.Country != nil || geoPlaceFilter(f) || f.ASN != nil || f.Sampled != nil
 }
 
 func geoUnsupported(f Filter) bool {
-	return f.Src != nil || f.Dst != nil || portSet(f) || f.Proto != nil || f.noProtocol || f.Exporter != nil || f.ASN != nil || f.Reputation != nil || f.Sampled != nil
+	return f.Src != nil || f.Dst != nil || portSet(f) || f.Proto != nil || f.noProtocol || f.Exporter != nil || geoPlaceFilter(f) || f.ASN != nil || f.Reputation != nil || f.Sampled != nil
 }
 
 func (q *Query) timeseriesRollup(ctx context.Context, f Filter, out Timeseries) (Timeseries, error) {
@@ -1201,11 +1222,15 @@ func scanFlow(rows rowScan) (FlowRow, int64, int64, error) {
 	var sampled, clamped int64
 	var bgpSrc, bgpDst, srcASN, dstASN sql.NullInt64
 	var srcName, dstName sql.NullString
+	var srcCountry, srcRegion, srcCity, dstCountry, dstRegion, dstCity sql.NullString
+	var srcLat, srcLon, dstLat, dstLon sql.NullFloat64
 	err := rows.Scan(&row.ID, &startMS, &endMS, &row.Exporter, &row.Domain, &row.Version, &row.Src, &row.Dst,
 		&srcPort, &dstPort, &proto, &packets, &octets, &row.CounterSemantics, &row.OctetSemantics,
 		&dir, &sampled, &interval, &algo, &clamped, &bgpSrc, &bgpDst, &row.SrcScope, &row.DstScope,
 		&row.SrcGeo, &row.DstGeo, &row.SrcASN, &row.DstASN, &row.SrcRep, &row.DstRep,
-		&srcASN, &srcName, &dstASN, &dstName)
+		&srcASN, &srcName, &dstASN, &dstName,
+		&srcCountry, &srcRegion, &srcCity, &srcLat, &srcLon,
+		&dstCountry, &dstRegion, &dstCity, &dstLat, &dstLon)
 	if err != nil {
 		return FlowRow{}, 0, 0, err
 	}
@@ -1234,7 +1259,21 @@ func scanFlow(rows rowScan) (FlowRow, int64, int64, error) {
 	}
 	row.SrcASNNumber, row.SrcASNName = storedASNValue(row.SrcASN, srcASN, srcName)
 	row.DstASNNumber, row.DstASNName = storedASNValue(row.DstASN, dstASN, dstName)
+	row.SrcCountry, row.SrcRegion, row.SrcCity = srcCountry.String, srcRegion.String, srcCity.String
+	row.DstCountry, row.DstRegion, row.DstCity = dstCountry.String, dstRegion.String, dstCity.String
+	row.SrcLat, row.SrcLon = coordPair(srcLat, srcLon)
+	row.DstLat, row.DstLon = coordPair(dstLat, dstLon)
 	return row, startMS, row.ID, nil
+}
+
+// coordPair returns both coordinates when each is stored.
+// A missing latitude or longitude returns nil, nil.
+func coordPair(lat, lon sql.NullFloat64) (*float64, *float64) {
+	if !lat.Valid || !lon.Valid {
+		return nil, nil
+	}
+	a, b := lat.Float64, lon.Float64
+	return &a, &b
 }
 
 // storedASNValue returns the enriched number and organization when outcome is value.

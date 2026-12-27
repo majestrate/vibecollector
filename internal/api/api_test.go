@@ -33,13 +33,13 @@ func TestNewServerNil(t *testing.T) {
 	}
 	counters := obs.NewCounters()
 	cfg := config.HTTP{APIPrefix: "/api/v1", QueryCacheTTL: time.Second, QueryCacheEntries: 8}
-	if _, err := NewServer(cfg, config.OAuth2{}, nil, db, counters, nil, nil); !errors.Is(err, ErrNilDep) {
+	if _, err := NewServer(cfg, config.OAuth2{}, nil, db, counters, nil, nil, nil); !errors.Is(err, ErrNilDep) {
 		t.Fatal(err)
 	}
-	if _, err := NewServer(cfg, config.OAuth2{}, q, nil, counters, nil, nil); !errors.Is(err, ErrNilDep) {
+	if _, err := NewServer(cfg, config.OAuth2{}, q, nil, counters, nil, nil, nil); !errors.Is(err, ErrNilDep) {
 		t.Fatal(err)
 	}
-	if _, err := NewServer(cfg, config.OAuth2{}, q, db, nil, nil, nil); !errors.Is(err, ErrNilDep) {
+	if _, err := NewServer(cfg, config.OAuth2{}, q, db, nil, nil, nil, nil); !errors.Is(err, ErrNilDep) {
 		t.Fatal(err)
 	}
 }
@@ -960,7 +960,7 @@ func TestStaticUINotGated(t *testing.T) {
 		QueryCacheEntries: 32,
 	}, config.OAuth2{
 		TokenTTL: time.Hour,
-	}, q, db, obs.NewCounters(), ui, nil)
+	}, q, db, obs.NewCounters(), ui, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1009,7 +1009,7 @@ func TestPublicBaseMount(t *testing.T) {
 	}, config.OAuth2{
 		Issuer:   "https://collector.example/app",
 		TokenTTL: time.Hour,
-	}, q, db, obs.NewCounters(), ui, nil)
+	}, q, db, obs.NewCounters(), ui, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1077,7 +1077,7 @@ func TestPublicBaseMount(t *testing.T) {
 		BasePath:          "/app",
 		QueryCacheTTL:     time.Second,
 		QueryCacheEntries: 8,
-	}, config.OAuth2{TokenTTL: time.Hour}, q, db, obs.NewCounters(), nil, nil)
+	}, config.OAuth2{TokenTTL: time.Hour}, q, db, obs.NewCounters(), nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1107,7 +1107,7 @@ func newAPI(t *testing.T, prefix, secret string) (*Server, *store.DB) {
 		QueryCacheEntries: 32,
 	}, config.OAuth2{
 		TokenTTL: time.Hour,
-	}, q, db, obs.NewCounters(), nil, nil)
+	}, q, db, obs.NewCounters(), nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

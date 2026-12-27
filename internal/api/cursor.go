@@ -9,11 +9,12 @@ import (
 )
 
 const (
-	cursorAADFlows    = "flows"
-	cursorAADMessages = "dns.messages"
-	cursorAADAddrs    = "dns.addrs"
-	cursorAADFailures = "dns.failures"
-	apiSecretSize     = chacha20poly1305.KeySize
+	cursorAADFlows         = "flows"
+	cursorAADMessages      = "dns.messages"
+	cursorAADAddrs         = "dns.addrs"
+	cursorAADFailures      = "dns.failures"
+	cursorAADGeoIPBackfill = "geoip.backfill"
+	apiSecretSize          = chacha20poly1305.KeySize
 )
 
 // sealCursor encrypts a keyset cursor with ChaCha20-Poly1305.

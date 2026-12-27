@@ -63,6 +63,10 @@ tags:
     description: |
       Local IPtoASN lookup and a write of missing ASN outcomes onto stored flows.
       These routes do not send addresses off the host. They are not the ASN traffic breakdown.
+  - name: geoip
+    description: |
+      Local GeoLite2 City lookup and a write of missing GeoIP outcomes onto stored flows.
+      These routes do not send addresses off the host. They are not the geographic aggregate.
   - name: dns
     description: |
       Captured DNS queries and responses from the separate DNS history database.
@@ -172,6 +176,7 @@ paths:
       summary: Exporter rows
       description: |
         Durable exporter state. No time range and no flow filter.
+        Each exporter address carries a query-time GeoIP annotation from the local city database.
         `last_seen` is the last packet time.
         `malformed`, `missing_template`, `gap_flows`, `gap_packets`, and `gap_records`
         are separate totals. The three gap counters are not summed.
@@ -193,6 +198,7 @@ paths:
                     domain: 0
                     version: 0
                     last_seen: "2026-11-09T12:00:01Z"
+                    geo: skipped
                     packets: 1
                     flows: 0
                     malformed: 1
@@ -227,6 +233,9 @@ paths:
         `sampling_algorithm` is present when the export carried one.
         `bgp_src_as` and `bgp_dst_as` are present when the export carried them.
         Outcome fields are `not_configured`, `no_data`, `error`, `value`, or `skipped`.
+        When a GeoIP outcome is `value`, the matching `src_country`/`dst_country`,
+        region, city, and coordinates are present when those columns are stored.
+        `city`, `region`, `min_lat`, `max_lat`, `min_lon`, and `max_lon` match either end.
 
         Pagination is a keyset, not an offset.
         `next_cursor` is an opaque ChaCha20-Poly1305 token.
@@ -254,6 +263,12 @@ paths:
         - $ref: "#/components/parameters/Proto"
         - $ref: "#/components/parameters/Exporter"
         - $ref: "#/components/parameters/Country"
+        - $ref: "#/components/parameters/City"
+        - $ref: "#/components/parameters/Region"
+        - $ref: "#/components/parameters/MinLat"
+        - $ref: "#/components/parameters/MaxLat"
+        - $ref: "#/components/parameters/MinLon"
+        - $ref: "#/components/parameters/MaxLon"
         - $ref: "#/components/parameters/Asn"
         - $ref: "#/components/parameters/Reputation"
         - $ref: "#/components/parameters/Sampled"
@@ -300,7 +315,12 @@ paths:
                         bgp_src_as: 64496
                         src_scope: global
                         dst_scope: private
-                        src_geo: not_configured
+                        src_geo: value
+                        src_country: US
+                        src_region: California
+                        src_city: Mountain View
+                        src_lat: 37.4
+                        src_lon: -122.1
                         dst_geo: skipped
                         src_asn: not_configured
                         dst_asn: skipped
@@ -336,7 +356,8 @@ paths:
 
         Native filters are `exporter`, `proto` (`ip_proto`, `-1` when the record had no protocol),
         and `sampled`.
-        `src`, `dst`, `port`, `src_port`, `dst_port`, `country`, `asn`, and `reputation` are unsupported.
+        `src`, `dst`, `port`, `src_port`, `dst_port`, `country`, `city`, `region`,
+        `min_lat`, `max_lat`, `min_lon`, `max_lon`, `asn`, and `reputation` are unsupported.
         `port`, `src_port`, and `dst_port` stay unsupported when more than one of them is set.
 
         If every active filter is native, `source` is `rollup`.
@@ -388,6 +409,12 @@ paths:
         - $ref: "#/components/parameters/Proto"
         - $ref: "#/components/parameters/Exporter"
         - $ref: "#/components/parameters/Country"
+        - $ref: "#/components/parameters/City"
+        - $ref: "#/components/parameters/Region"
+        - $ref: "#/components/parameters/MinLat"
+        - $ref: "#/components/parameters/MaxLat"
+        - $ref: "#/components/parameters/MinLon"
+        - $ref: "#/components/parameters/MaxLon"
         - $ref: "#/components/parameters/Asn"
         - $ref: "#/components/parameters/Reputation"
         - $ref: "#/components/parameters/Sampled"
@@ -442,8 +469,11 @@ paths:
 
         Native filters are `by`, and an address only when it is `src` with `by=src`
         or `dst` with `by=dst` (equality on `addr`).
-        `port`, `src_port`, `dst_port`, `proto`, `exporter`, `country`, `asn`,
+        `port`, `src_port`, `dst_port`, `proto`, `exporter`, `country`, `city`,
+        `region`, `min_lat`, `max_lat`, `min_lon`, `max_lon`, `asn`,
         `reputation`, `sampled`, the opposite address, and both addresses are unsupported.
+        Each listed address carries a query-time GeoIP annotation.
+        The OTHER sentinel is not a listed row and has no GeoIP.
         Unsupported filters use the same flows fallback and `filter_outside_raw` rule
         as `GET /api/v1/timeseries`.
 
@@ -466,6 +496,12 @@ paths:
         - $ref: "#/components/parameters/Proto"
         - $ref: "#/components/parameters/Exporter"
         - $ref: "#/components/parameters/Country"
+        - $ref: "#/components/parameters/City"
+        - $ref: "#/components/parameters/Region"
+        - $ref: "#/components/parameters/MinLat"
+        - $ref: "#/components/parameters/MaxLat"
+        - $ref: "#/components/parameters/MinLon"
+        - $ref: "#/components/parameters/MaxLon"
         - $ref: "#/components/parameters/Asn"
         - $ref: "#/components/parameters/Reputation"
         - $ref: "#/components/parameters/Sampled"
@@ -494,6 +530,7 @@ paths:
                     octets: "1000"
                     packets: "10"
                     flows: 2
+                    geo: no_data
         "400":
           $ref: "#/components/responses/BadQuery"
         "401":
@@ -511,7 +548,8 @@ paths:
         The native filter is `asn` (the enriched ASN, or the export BGP AS when
         the enriched outcome is not `value`).
         `src`, `dst`, `port`, `src_port`, `dst_port`, `proto`, `exporter`,
-        `country`, `reputation`, and `sampled` are unsupported.
+        `country`, `city`, `region`, `min_lat`, `max_lat`, `min_lon`, `max_lon`,
+        `reputation`, and `sampled` are unsupported.
         Unsupported filters use the same flows fallback and `filter_outside_raw` rule
         as `GET /api/v1/timeseries`.
 
@@ -536,6 +574,12 @@ paths:
         - $ref: "#/components/parameters/Proto"
         - $ref: "#/components/parameters/Exporter"
         - $ref: "#/components/parameters/Country"
+        - $ref: "#/components/parameters/City"
+        - $ref: "#/components/parameters/Region"
+        - $ref: "#/components/parameters/MinLat"
+        - $ref: "#/components/parameters/MaxLat"
+        - $ref: "#/components/parameters/MinLon"
+        - $ref: "#/components/parameters/MaxLon"
         - $ref: "#/components/parameters/Asn"
         - $ref: "#/components/parameters/Reputation"
         - $ref: "#/components/parameters/Sampled"
@@ -583,7 +627,9 @@ paths:
         the flows fallback on this route.
 
         `src`, `dst`, `port`, `src_port`, `dst_port`, `proto`, `exporter`,
-        `country`, `asn`, and `sampled` are unsupported.
+        `country`, `city`, `region`, `min_lat`, `max_lat`, `min_lon`, `max_lon`,
+        `asn`, and `sampled` are unsupported.
+        Each listed address carries a query-time GeoIP annotation.
         Those unsupported filters use the same flows fallback and `filter_outside_raw` rule
         as `GET /api/v1/timeseries`.
 
@@ -606,6 +652,12 @@ paths:
         - $ref: "#/components/parameters/Proto"
         - $ref: "#/components/parameters/Exporter"
         - $ref: "#/components/parameters/Country"
+        - $ref: "#/components/parameters/City"
+        - $ref: "#/components/parameters/Region"
+        - $ref: "#/components/parameters/MinLat"
+        - $ref: "#/components/parameters/MaxLat"
+        - $ref: "#/components/parameters/MinLon"
+        - $ref: "#/components/parameters/MaxLon"
         - $ref: "#/components/parameters/Asn"
         - $ref: "#/components/parameters/Reputation"
         - $ref: "#/components/parameters/Sampled"
@@ -631,6 +683,7 @@ paths:
                   - direction: src
                     addr: 203.0.113.5
                     category: malware
+                    geo: no_data
                     octets: "10"
                     packets: "1"
                     flows: 1
@@ -655,7 +708,8 @@ paths:
         `GET /api/v1/timeseries` is the total that does not double-count.
 
         The native filter is `country` (country rows, and paths with that country on either end).
-        `src`, `dst`, `port`, `src_port`, `dst_port`, `proto`, `exporter`, `asn`,
+        `src`, `dst`, `port`, `src_port`, `dst_port`, `proto`, `exporter`, `city`,
+        `region`, `min_lat`, `max_lat`, `min_lon`, `max_lon`, `asn`,
         `reputation`, and `sampled` are unsupported.
         Unsupported filters use the same flows fallback and `filter_outside_raw` rule
         as `GET /api/v1/timeseries`.
@@ -686,6 +740,12 @@ paths:
         - $ref: "#/components/parameters/Proto"
         - $ref: "#/components/parameters/Exporter"
         - $ref: "#/components/parameters/Country"
+        - $ref: "#/components/parameters/City"
+        - $ref: "#/components/parameters/Region"
+        - $ref: "#/components/parameters/MinLat"
+        - $ref: "#/components/parameters/MaxLat"
+        - $ref: "#/components/parameters/MinLon"
+        - $ref: "#/components/parameters/MaxLon"
         - $ref: "#/components/parameters/Asn"
         - $ref: "#/components/parameters/Reputation"
         - $ref: "#/components/parameters/Sampled"
@@ -1015,6 +1075,171 @@ paths:
                   value:
                     error: query_timeout
 
+  /api/v1/geoip:
+    get:
+      tags: [geoip]
+      operationId: lookupGeoIP
+      summary: Look up GeoIP for one address
+      description: |
+        Reads the local GeoLite2 City databases. It does no network I/O.
+        `ip` is required. A non-global address is `kind` `skipped` and is not looked up.
+        A database miss is `kind` `no_data`. A missing database is 503 `not_configured`.
+        This is not `GET /geo`, which is the geographic aggregate for a time window.
+      security: [{ oauth2: [read] }]
+      parameters:
+        - name: ip
+          in: query
+          required: true
+          description: Address to look up. IPv4-mapped IPv6 is unmapped first.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The lookup result. `kind` is `value`, `no_data`, `error`, or `skipped`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GeoIPLookup"
+              examples:
+                address:
+                  value:
+                    kind: value
+                    country: US
+                    region: California
+                    city: Mountain View
+                    lat: 37.4056
+                    lon: -122.0775
+                miss:
+                  value:
+                    kind: no_data
+                skipped:
+                  value:
+                    kind: skipped
+        "400":
+          description: `ip` is missing or is not an address.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetBadRequest"
+              example:
+                error: bad_request
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "503":
+          description: The local GeoIP databases are not configured. No lookup is performed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ASNUnavailable"
+              example:
+                error: not_configured
+
+  /api/v1/geoip-backfill:
+    post:
+      tags: [geoip]
+      operationId: backfillGeoIP
+      summary: Write missing GeoIP outcomes onto stored flows
+      description: |
+        Looks up one page of distinct endpoints whose GeoIP outcome is `not_configured`, `no_data`, or `error`
+        and stores the result on those flow rows.
+        `start` and `end` are both RFC 3339. Together they limit the write to that half-open window.
+        Omitting both updates every stored flow. Supplying only one of them is 400 `bad_range`.
+        Addresses are ordered by the stored address text.
+        `limit` defaults to 100 and cannot exceed 500. A limit outside 1 through 500 is 400 `bad_range`.
+        `cursor` is the `next_cursor` from the previous page. The first page omits `cursor`.
+        A cursor that is not this route's ChaCha20-Poly1305 keyset is 400 `bad_range`.
+        An empty `next_cursor` means there is no next page. Pass a non-empty `next_cursor` back as `cursor`.
+        An address that is not global is stored as `skipped` and is not looked up.
+        A database miss is stored as `no_data`. A lookup error leaves that address unchanged.
+        Rows already stored as `value` or `skipped` are not changed.
+        `geo_country_5m`, `geo_path_5m`, and the other traffic rollups are not rebuilt,
+        so the map and globe for that past window stay as they were at ingest.
+        A missing database is 503 `not_configured` and writes nothing.
+        The query cache is dropped after a successful write.
+        `src_rows` and `dst_rows` count rows whose GeoIP columns changed on this page.
+      security: [{ oauth2: [read] }]
+      parameters:
+        - name: start
+          in: query
+          required: false
+          description: Window start, RFC 3339. Required when `end` is set.
+          schema:
+            type: string
+            format: date-time
+        - name: end
+          in: query
+          required: false
+          description: Window end, RFC 3339, exclusive. Required when `start` is set. Must be after `start`.
+          schema:
+            type: string
+            format: date-time
+        - name: limit
+          in: query
+          required: false
+          description: Address page size. Omitted uses 100. Maximum 500.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 100
+        - name: cursor
+          in: query
+          required: false
+          description: |
+            Keyset cursor from `next_cursor` on this route.
+            It is an opaque ChaCha20-Poly1305 token. The server decrypts it with
+            the persisted API secret and binds the last address from the previous page.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: |
+            How many addresses were considered on this page and how many flow rows changed.
+            `values`, `no_data`, `skipped`, and `lookup_errors` partition `addresses`.
+            `next_cursor` is empty when there is no next page.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GeoIPBackfill"
+              example:
+                addresses: 4
+                src_rows: 3
+                dst_rows: 2
+                values: 2
+                no_data: 1
+                skipped: 1
+                lookup_errors: 0
+                next_cursor: ""
+        "400":
+          $ref: "#/components/responses/BadRange"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          description: The database write failed. That call writes nothing.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QueryFailed"
+              example:
+                error: query_failed
+        "503":
+          description: |
+            The local GeoIP databases are not configured, or the write exceeded 2 minutes.
+            `not_configured` writes nothing.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/ASNUnavailable"
+                  - $ref: "#/components/schemas/QueryTimeout"
+              examples:
+                not_configured:
+                  value:
+                    error: not_configured
+                query_timeout:
+                  value:
+                    error: query_timeout
+
   /api/v1/protocol:
     get:
       tags: [netdb]
@@ -1268,6 +1493,8 @@ paths:
       description: |
         One page of captured DNS messages in the time range.
         The same lookup on two interfaces is two rows.
+        Each source and destination carries a query-time GeoIP annotation.
+        Flow filters on the shared bar are not applied here.
         Pagination is the same keyset cursor as `/flows`.
         Pass `next_cursor` back as `cursor`. An empty `next_cursor` means there is no next page.
       security: [{ oauth2: [read] }]
@@ -1344,7 +1571,9 @@ paths:
       tags: [dns]
       operationId: getDNSMessage
       summary: One DNS message
-      description: Questions, records, and the paired query when pairing succeeded. raw=1 adds the payload as base64.
+      description: |
+        Questions, records, and the paired query when pairing succeeded. raw=1 adds the payload as base64.
+        The source, the destination, and each A or AAAA record carry a query-time GeoIP annotation.
       security: [{ oauth2: [read] }]
       parameters:
         - name: id
@@ -1404,6 +1633,7 @@ paths:
       tags: [dns]
       operationId: getDNSName
       summary: History for one name
+      description: Each event source carries a query-time GeoIP annotation.
       security: [{ oauth2: [read] }]
       parameters:
         - name: name
@@ -1429,6 +1659,7 @@ paths:
       tags: [dns]
       operationId: listDNSClients
       summary: Addresses that sent queries
+      description: Each client address carries a query-time GeoIP annotation.
       security: [{ oauth2: [read] }]
       parameters:
         - $ref: "#/components/parameters/Start"
@@ -1453,6 +1684,7 @@ paths:
       tags: [dns]
       operationId: listDNSFailures
       summary: Port-53 packets that failed to decode
+      description: Each source and destination carries a query-time GeoIP annotation.
       security: [{ oauth2: [read] }]
       parameters:
         - $ref: "#/components/parameters/Start"
@@ -1489,6 +1721,7 @@ paths:
         An IPv4 prefix matches A. An IPv6 prefix matches AAAA.
         A host address without a slash is a /32 or /128.
         Default section is answer.
+        Each record address carries a query-time GeoIP annotation.
         Pagination is the same keyset cursor as `/flows`.
         Pass `next_cursor` back as `cursor`. An empty `next_cursor` means there is no next page.
       security: [{ oauth2: [read] }]
@@ -1925,6 +2158,75 @@ components:
         minLength: 2
         maxLength: 2
         example: US
+    City:
+      name: city
+      in: query
+      required: false
+      description: |
+        City name, matched on either end. Case-sensitive equality with the stored city.
+        Native on flows. Unsupported on every rollup route, including geo.
+      schema:
+        type: string
+        maxLength: 128
+        example: Mountain View
+    Region:
+      name: region
+      in: query
+      required: false
+      description: |
+        Region or state name, matched on either end. Case-sensitive equality with the stored region.
+        Native on flows. Unsupported on every rollup route, including geo.
+      schema:
+        type: string
+        maxLength: 128
+        example: California
+    MinLat:
+      name: min_lat
+      in: query
+      required: false
+      description: |
+        Inclusive minimum latitude in decimal degrees, -90 to 90.
+        A flow matches when either end has coordinates inside every bound that is set.
+        Native on flows. Unsupported on every rollup route, including geo.
+        A minimum above `max_lat` is 400 `bad_range`.
+      schema:
+        type: number
+        minimum: -90
+        maximum: 90
+    MaxLat:
+      name: max_lat
+      in: query
+      required: false
+      description: |
+        Inclusive maximum latitude in decimal degrees, -90 to 90.
+        Native on flows. Unsupported on every rollup route, including geo.
+      schema:
+        type: number
+        minimum: -90
+        maximum: 90
+    MinLon:
+      name: min_lon
+      in: query
+      required: false
+      description: |
+        Inclusive minimum longitude in decimal degrees, -180 to 180.
+        Native on flows. Unsupported on every rollup route, including geo.
+        A minimum above `max_lon` is 400 `bad_range`.
+      schema:
+        type: number
+        minimum: -180
+        maximum: 180
+    MaxLon:
+      name: max_lon
+      in: query
+      required: false
+      description: |
+        Inclusive maximum longitude in decimal degrees, -180 to 180.
+        Native on flows. Unsupported on every rollup route, including geo.
+      schema:
+        type: number
+        minimum: -180
+        maximum: 180
     Asn:
       name: asn
       in: query
@@ -2615,6 +2917,23 @@ components:
           $ref: "#/components/schemas/JsonCount"
         gap_records:
           $ref: "#/components/schemas/JsonCount"
+        geo:
+          $ref: "#/components/schemas/Outcome"
+        country:
+          type: string
+          description: ISO 3166-1 alpha-2. Present when `geo` is `value` and a country is stored.
+        region:
+          type: string
+          description: Region or state. Present when `geo` is `value` and a region is stored.
+        city:
+          type: string
+          description: City. Present when `geo` is `value` and a city is stored.
+        lat:
+          type: number
+          description: Latitude. Present with `lon` when `geo` is `value` and coordinates are stored.
+        lon:
+          type: number
+          description: Longitude. Present with `lat` when `geo` is `value` and coordinates are stored.
     Range:
       type: object
       required: [start, end, tz, boundary_adjusted]
@@ -2826,6 +3145,36 @@ components:
           $ref: "#/components/schemas/Outcome"
         dst_geo:
           $ref: "#/components/schemas/Outcome"
+        src_country:
+          type: string
+          description: Source ISO 3166-1 alpha-2. Present when `src_geo` is `value` and a country is stored.
+        src_region:
+          type: string
+          description: Source region. Present when `src_geo` is `value` and a region is stored.
+        src_city:
+          type: string
+          description: Source city. Present when `src_geo` is `value` and a city is stored.
+        src_lat:
+          type: number
+          description: Source latitude. Present with `src_lon` when coordinates are stored.
+        src_lon:
+          type: number
+          description: Source longitude. Present with `src_lat` when coordinates are stored.
+        dst_country:
+          type: string
+          description: Destination ISO 3166-1 alpha-2. Present when `dst_geo` is `value` and a country is stored.
+        dst_region:
+          type: string
+          description: Destination region. Present when `dst_geo` is `value` and a region is stored.
+        dst_city:
+          type: string
+          description: Destination city. Present when `dst_geo` is `value` and a city is stored.
+        dst_lat:
+          type: number
+          description: Destination latitude. Present with `dst_lon` when coordinates are stored.
+        dst_lon:
+          type: number
+          description: Destination longitude. Present with `dst_lat` when coordinates are stored.
         src_asn:
           $ref: "#/components/schemas/Outcome"
         dst_asn:
@@ -2936,6 +3285,67 @@ components:
           type: integer
           minimum: 0
           description: Addresses left unchanged because the lookup failed.
+    GeoIPBackfill:
+      type: object
+      additionalProperties: false
+      required: [addresses, src_rows, dst_rows, values, no_data, skipped, lookup_errors, next_cursor]
+      description: |
+        Counts from one GeoIP backfill page.
+        `src_rows` and `dst_rows` are flow rows whose GeoIP columns changed on this page.
+      properties:
+        addresses:
+          type: integer
+          minimum: 0
+          description: Distinct endpoints on this page whose outcome was `not_configured`, `no_data`, or `error`.
+        src_rows:
+          type: integer
+          minimum: 0
+        dst_rows:
+          type: integer
+          minimum: 0
+        values:
+          type: integer
+          minimum: 0
+          description: Addresses stored as `value`.
+        no_data:
+          type: integer
+          minimum: 0
+          description: Addresses the database does not contain, stored as `no_data`.
+        skipped:
+          type: integer
+          minimum: 0
+          description: Addresses that are not global, stored as `skipped`.
+        lookup_errors:
+          type: integer
+          minimum: 0
+          description: Addresses left unchanged because the lookup failed.
+        next_cursor:
+          type: string
+          description: |
+            Keyset cursor for the next page, or empty when there is no next page.
+            Opaque ChaCha20-Poly1305 token. Pass it back as `cursor`.
+    GeoIPLookup:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      description: One local GeoIP lookup.
+      properties:
+        kind:
+          type: string
+          enum: [value, no_data, error, skipped]
+        country:
+          type: string
+        region:
+          type: string
+        city:
+          type: string
+        lat:
+          type: number
+        lon:
+          type: number
+        code:
+          type: string
+          description: Present when `kind` is `error`. `lookup` or `timeout`.
     Timeseries:
       type: object
       additionalProperties: false
@@ -3084,6 +3494,18 @@ components:
           type: integer
           minimum: 0
           description: Flow count for this address. A JSON number.
+        geo:
+          $ref: "#/components/schemas/Outcome"
+        country:
+          type: string
+        region:
+          type: string
+        city:
+          type: string
+        lat:
+          type: number
+        lon:
+          type: number
     ASNs:
       type: object
       additionalProperties: false
@@ -3202,6 +3624,18 @@ components:
           type: integer
           minimum: 0
           description: Flow count. A JSON number.
+        geo:
+          $ref: "#/components/schemas/Outcome"
+        country:
+          type: string
+        region:
+          type: string
+        city:
+          type: string
+        lat:
+          type: number
+        lon:
+          type: number
     Geo:
       type: object
       additionalProperties: false

@@ -11,6 +11,7 @@ import {
   relativeWindow,
   useFilters,
 } from "./filters";
+import { geoText } from "./geoip";
 import { asText, bumpQueries, QueryNotice, useRefresh } from "./query";
 import { ASNView } from "./views/ASNView";
 import { FlowsView } from "./views/FlowsView";
@@ -23,7 +24,7 @@ import { TrafficView } from "./views/TrafficView";
 
 const TZ_KEY = "vibecollector.tz";
 
-const FIELD_KEYS = ["src", "dst", "port", "src_port", "dst_port", "proto", "exporter", "country", "asn", "reputation"] as const;
+const FIELD_KEYS = ["src", "dst", "port", "src_port", "dst_port", "proto", "exporter", "country", "city", "region", "min_lat", "max_lat", "min_lon", "max_lon", "asn", "reputation"] as const;
 
 const FIELD_LABELS: { key: (typeof FIELD_KEYS)[number]; label: string }[] = [
   { key: "src", label: "Source" },
@@ -34,6 +35,12 @@ const FIELD_LABELS: { key: (typeof FIELD_KEYS)[number]; label: string }[] = [
   { key: "proto", label: "Protocol" },
   { key: "exporter", label: "Exporter" },
   { key: "country", label: "Country" },
+  { key: "city", label: "City" },
+  { key: "region", label: "Region" },
+  { key: "min_lat", label: "Min latitude" },
+  { key: "max_lat", label: "Max latitude" },
+  { key: "min_lon", label: "Min longitude" },
+  { key: "max_lon", label: "Max longitude" },
   { key: "asn", label: "ASN" },
   { key: "reputation", label: "Reputation" },
 ];
@@ -327,6 +334,12 @@ interface ExporterRow {
   domain: number | string;
   version: number | string;
   last_seen: string;
+  geo?: string;
+  country?: string;
+  region?: string;
+  city?: string;
+  lat?: number;
+  lon?: number;
   malformed: number | string;
   missing_template: number | string;
   gap_flows: number | string;
@@ -384,6 +397,7 @@ function ExporterStrip(): ReactElement {
           <thead>
             <tr>
               <th>Exporter</th>
+              <th>GeoIP</th>
               <th>Domain</th>
               <th>Version</th>
               <th>Last packet</th>
@@ -396,8 +410,9 @@ function ExporterStrip(): ReactElement {
           </thead>
           <tbody>
             {rows.map((row) => (
-              <tr key={`${row.exporter}-${row.domain}`}>
+              <tr key={`${row.exporter}-${row.domain}-${row.version}`}>
                 <td>{row.exporter}</td>
+                <td>{geoText(row.geo, row.country, row.region, row.city, row.lat, row.lon)}</td>
                 <td>{asText(row.domain)}</td>
                 <td>{asText(row.version)}</td>
                 <td>{safeWall(row.last_seen, filters.tz)}</td>
@@ -425,6 +440,12 @@ function draftFrom(filters: Filters): Draft {
     proto: filters.proto ?? "",
     exporter: filters.exporter ?? "",
     country: filters.country ?? "",
+    city: filters.city ?? "",
+    region: filters.region ?? "",
+    min_lat: filters.min_lat ?? "",
+    max_lat: filters.max_lat ?? "",
+    min_lon: filters.min_lon ?? "",
+    max_lon: filters.max_lon ?? "",
     asn: filters.asn ?? "",
     reputation: filters.reputation ?? "",
     sampled: filters.sampled ?? "",

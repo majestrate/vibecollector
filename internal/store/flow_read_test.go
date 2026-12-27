@@ -27,6 +27,10 @@ func TestFlowReadVariants(t *testing.T) {
 	dstPort := uint16(443)
 	proto := uint8(6)
 	country := "US"
+	city := "Berlin"
+	region := "BE"
+	minLat, maxLat := 52.0, 53.0
+	minLon, maxLon := 13.0, 14.0
 	asn := uint32(64500)
 	sampled := false
 
@@ -39,6 +43,9 @@ func TestFlowReadVariants(t *testing.T) {
 		{Start: start, End: end, TZ: "UTC", DstPort: &dstPort},
 		{Start: start, End: end, TZ: "UTC", Proto: &proto},
 		{Start: start, End: end, TZ: "UTC", Country: &country},
+		{Start: start, End: end, TZ: "UTC", City: &city},
+		{Start: start, End: end, TZ: "UTC", Region: &region},
+		{Start: start, End: end, TZ: "UTC", MinLat: &minLat, MaxLat: &maxLat, MinLon: &minLon, MaxLon: &maxLon},
 		{Start: start, End: end, TZ: "UTC", ASN: &asn},
 		{Start: start, End: end, TZ: "UTC", Sampled: &sampled},
 	}
@@ -81,6 +88,11 @@ func TestFlowReadVariants(t *testing.T) {
 		"", "", "",
 		-1, -1, -1, -1, -1,
 		"", 0, "", "", 0, "", "",
+		"", "", "",
+		"", "", "",
+		0,
+		0, 0.0, 0, 0.0, 0, 0.0, 0, 0.0,
+		0, 0.0, 0, 0.0, 0, 0.0, 0, 0.0,
 		-1, -1,
 		0, int64(0), int64(0), int64(0),
 		10,
@@ -112,15 +124,47 @@ func insertReadFlow(t *testing.T, db *DB, start time.Time, src, dst string, srcP
 		src, dst, src_port, dst_port, ip_proto, packets, octets, counter_semantics, octet_semantics,
 		sampled, src_scope, dst_scope,
 		src_geo_outcome, dst_geo_outcome, src_asn_outcome, dst_asn_outcome, src_rep_outcome, dst_rep_outcome,
-		src_country, dst_country, src_asn, src_asn_name, dst_asn, dst_asn_name
-	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		src_country, dst_country, src_city, dst_city, src_region, dst_region,
+		src_lat, src_lon, dst_lat, dst_lon,
+		src_asn, src_asn_name, dst_asn, dst_asn_name
+	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		ms, ms+1000, ms, "receive", "192.0.2.1", 0, 5,
 		src, dst, srcPort, dstPort, proto, 1, 100, "delta", "ip",
 		0, "global", "global",
 		"value", "value", "value", "value", "not_configured", "not_configured",
-		srcCountry, dstCountry, srcASN, "AS", dstASN, "AS",
+		srcCountry, dstCountry, cityOf(srcCountry), cityOf(dstCountry), regionOf(srcCountry), regionOf(dstCountry),
+		latOf(srcCountry), lonOf(srcCountry), latOf(dstCountry), lonOf(dstCountry),
+		srcASN, "AS", dstASN, "AS",
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+func cityOf(country string) string {
+	if country == "DE" {
+		return "Berlin"
+	}
+	return "Testville"
+}
+
+func regionOf(country string) string {
+	if country == "DE" {
+		return "BE"
+	}
+	return "TS"
+}
+
+func latOf(country string) float64 {
+	if country == "DE" {
+		return 52.5
+	}
+	return 40.0
+}
+
+func lonOf(country string) float64 {
+	if country == "DE" {
+		return 13.4
+	}
+	return -74.0
 }
