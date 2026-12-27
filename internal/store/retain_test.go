@@ -10,6 +10,7 @@ import (
 	"github.com/majestrate/vibecollector/internal/config"
 	"github.com/majestrate/vibecollector/internal/flow"
 	"github.com/majestrate/vibecollector/internal/obs"
+	"github.com/majestrate/vibecollector/internal/utils"
 )
 
 func TestNewSweeperRejectsNil(t *testing.T) {
@@ -65,7 +66,7 @@ func TestStatfsErrorKeepsShedAndDeletes(t *testing.T) {
 }
 
 func TestStatfsFreeReadsVolume(t *testing.T) {
-	n, err := statfsFree(t.TempDir())
+	n, err := utils.FreeBytes(t.TempDir())
 	if err != nil || n == 0 {
 		t.Fatal(err, n)
 	}

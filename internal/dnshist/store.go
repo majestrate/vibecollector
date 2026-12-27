@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/majestrate/vibecollector/internal/config"
+	"github.com/majestrate/vibecollector/internal/utils"
 
 	_ "modernc.org/sqlite"
 )
@@ -25,7 +26,7 @@ type DB struct {
 	session   int64
 	pending   map[pairKey]pendingQuery
 	// gate keeps Vacuum from running beside another statement on this pool.
-	gate sqlGate
+	gate utils.SQLGate
 	// maxOpen and maxIdle are the pool limits Vacuum restores.
 	maxOpen int
 	maxIdle int
@@ -98,9 +99,7 @@ func Open(cfg config.DNS) (*DB, error) {
 		pending: map[pairKey]pendingQuery{},
 		maxOpen: poolConns, maxIdle: poolIdle,
 	}
-	// cond must point at this db.gate.mu. Copying the gate after this sets
-	// the condition on a different mutex.
-	db.gate.cond = sync.NewCond(&db.gate.mu)
+	db.gate.Init()
 	return db, nil
 }
 
@@ -167,7 +166,7 @@ func (db *DB) Write(ctx context.Context, ev Event) error {
 
 func (db *DB) writeMessage(ctx context.Context, session int64, ev Event) error {
 	msg := ev.Message
-	release := db.gate.share()
+	release := db.gate.Share()
 	defer release()
 	tx, err := db.pool.BeginTx(ctx, nil)
 	if err != nil {

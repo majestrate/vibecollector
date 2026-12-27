@@ -9,6 +9,7 @@ import (
 
 	"github.com/majestrate/vibecollector/internal/config"
 	"github.com/majestrate/vibecollector/internal/obs"
+	"github.com/majestrate/vibecollector/internal/utils"
 )
 
 const (
@@ -33,7 +34,7 @@ var rollupTables = [...]string{
 
 // freeBytes is free space, in bytes, on the volume that holds path.
 // Tests replace it to force the disk-shed condition without filling the disk.
-var freeBytes = statfsFree
+var freeBytes = utils.FreeBytes
 
 // sweeperNow is the clock retention is measured from.
 // Tests replace it so a stored future timestamp can age out without sleeping.

@@ -52,7 +52,7 @@ Configuration changes require daemon restart (for now):
 
     $ sudo systemctl restart vibecollector
 
-A restart logs the package version at info, then applies pending schema migrations before the collector listens. The journal records each migration stage at info, including the file currently being applied.
+A restart logs the package version at info, then applies pending schema migrations before the collector listens. The journal records each migration stage at info, including the file currently being applied. A vacuum logs start and finish at info. While it runs, the journal logs an approximate phase when that phase changes, and every 10 seconds while the phase stays the same.
 
 Use an oauth credential you created to authorize yourself access to it.
 

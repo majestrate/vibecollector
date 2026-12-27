@@ -87,7 +87,7 @@ func TestVacuumRejectsNilAndCanceled(t *testing.T) {
 
 func TestVacuumWaitsForSharedSQL(t *testing.T) {
 	db := openVacuumDB(t)
-	release := db.gate.share()
+	release := db.gate.Share()
 	defer release()
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()

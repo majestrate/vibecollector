@@ -1,5 +1,5 @@
 - semver: "0.1.1-1"
-  date: "2026-12-27T17:38:16Z"
+  date: "2026-12-27T17:52:33Z"
   packager: "Jeff Becker <jeff@llarp.net>"
   deb:
     urgency: medium
@@ -13,6 +13,7 @@
     - note: "Log each schema migration stage at info before the collector listens."
     - note: "Apply db.vacuum_on_start and db.vacuum_interval to the DNS history database as well as the flow database."
     - note: "Log the package version at info on daemon startup."
+    - note: "Log an approximate vacuum phase when it changes, and every 10 seconds while a rebuild runs."
 - semver: "0.1.0-1"
   date: "2026-12-27T16:09:24Z"
   packager: "Jeff Becker <jeff@llarp.net>"

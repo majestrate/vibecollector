@@ -12,11 +12,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/majestrate/vibecollector/internal/config"
+	"github.com/majestrate/vibecollector/internal/utils"
 	"github.com/pressly/goose/v3"
 
 	_ "modernc.org/libc" // Keep the pinned libc version in the main module.
@@ -63,7 +63,7 @@ type DB struct {
 	// Open creates it once and reloads it on later opens.
 	apiSecret []byte
 	// gate keeps Vacuum from running beside another statement on this pool.
-	gate sqlGate
+	gate utils.SQLGate
 	// maxOpen and maxIdle are the pool limits Vacuum restores.
 	maxOpen int
 	maxIdle int
@@ -113,9 +113,7 @@ func Open(cfg config.DB) (*DB, error) {
 		maxOpen:      poolConns,
 		maxIdle:      poolIdle,
 	}
-	// cond must point at this db.gate.mu. Copying the gate after this sets
-	// the condition on a different mutex.
-	db.gate.cond = sync.NewCond(&db.gate.mu)
+	db.gate.Init()
 	if err := db.ensureAPISecret(); err != nil {
 		_ = db.Close()
 		return nil, err

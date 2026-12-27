@@ -1,6 +1,6 @@
 //go:build freebsd
 
-package dnshist
+package utils
 
 import (
 	"fmt"
@@ -8,9 +8,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// statfsFree reports free bytes on the volume that holds path.
+// FreeBytes reports free bytes on the volume that holds path.
 // A negative Bavail is an error. Free space is that count times Bsize.
-func statfsFree(path string) (uint64, error) {
+// A non-nil error means the volume could not be measured.
+func FreeBytes(path string) (uint64, error) {
 	var st unix.Statfs_t
 	if err := unix.Statfs(path, &st); err != nil {
 		return 0, err
