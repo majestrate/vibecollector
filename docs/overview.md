@@ -20,6 +20,8 @@ The listen address and port are configurable. The default port is UDP 2055, whic
 
 Flows are written to a SQLite database on the collector host. The database is the copy the UI reads. The UI shows stored flows and rollups, so a refresh does not depend on a device exporting at that moment.
 
+On start the daemon applies any pending schema migrations before it listens. It logs the current and target versions, then logs each pending migration before that file runs and again after it commits. It also logs the SQLite optimize pass that follows. A large database can spend several minutes in one of those stages, and the journal shows which stage is running.
+
 Old flows and rollups are deleted on a retention schedule. Those deletes leave free pages in the file until SQLite rebuilds it. `db.vacuum_on_start` runs that rebuild once after the database opens and before the collector listens. `db.vacuum_interval` runs it again on a period while the process is up. `0s` leaves the timer off. The two settings are independent, and the timer's first pass waits one full interval. A vacuum needs about as much free disk as the database file. Readers and writers wait until it finishes. A failed startup vacuum stops the process. A failed timer pass is logged and the collector keeps running. The shortest timer period is one minute.
 
 Each stored flow keeps the endpoints, ports, protocol, packet and byte counts, timing, the exporter that sent it, and sampling information when the exporter included it. Sampled flows are labeled as sampled. Byte and packet totals on a sampled export are the sampled counts, not a reconstructed full-traffic estimate.

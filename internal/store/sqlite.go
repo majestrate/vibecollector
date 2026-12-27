@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -174,6 +176,8 @@ func uriPath(filePath string) string {
 // applyMigrations records any schema_migrations versions already present, then
 // runs pending goose files from fsys. fsys holds migrations/*.sql at its root
 // directory named migrations. A failed version is rolled back with that file.
+// Each pending version is logged at info before it runs and again after it
+// commits, then PRAGMA optimize is logged the same way.
 func applyMigrations(pool *sql.DB, fsys fs.FS) error {
 	if err := adoptLegacyMigrations(pool); err != nil {
 		return err
@@ -186,13 +190,60 @@ func applyMigrations(pool *sql.DB, fsys fs.FS) error {
 	if err != nil {
 		return fmt.Errorf("store: migrations: %w", err)
 	}
-	if _, err := provider.Up(context.Background()); err != nil {
-		return fmt.Errorf("store: migration: %w", err)
+	if err := applyPending(provider, "store"); err != nil {
+		return err
 	}
+	slog.Info("store optimize starting")
+	start := time.Now()
 	if _, err := pool.Exec(`PRAGMA optimize`); err != nil {
 		return fmt.Errorf("store: optimize: %w", err)
 	}
+	slog.Info("store optimize finished", "duration", time.Since(start))
 	return nil
+}
+
+// applyPending logs the current and target schema versions, then applies each
+// pending goose file. The applying line is written before UpByOne so a long
+// index build is visible while it runs. A failed version is returned as an
+// error and is not logged as applied.
+func applyPending(provider *goose.Provider, dbName string) error {
+	ctx := context.Background()
+	current, target, err := provider.GetVersions(ctx)
+	if err != nil {
+		return fmt.Errorf("%s: migrations: %w", dbName, err)
+	}
+	slog.Info(dbName+" migrations", "current", current, "target", target)
+	for {
+		next, err := nextPending(provider)
+		if err != nil {
+			return fmt.Errorf("%s: migrations: %w", dbName, err)
+		}
+		if next == nil {
+			return nil
+		}
+		source := filepath.Base(next.Path)
+		slog.Info(dbName+" migration applying", "version", next.Version, "source", source)
+		result, err := provider.UpByOne(ctx)
+		if err != nil {
+			return fmt.Errorf("%s: migration: %w", dbName, err)
+		}
+		slog.Info(dbName+" migration applied", "version", result.Source.Version, "source", filepath.Base(result.Source.Path), "duration", result.Duration)
+	}
+}
+
+// nextPending returns the lowest pending migration source, or nil when the
+// database is already at the target version.
+func nextPending(provider *goose.Provider) (*goose.Source, error) {
+	status, err := provider.Status(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range status {
+		if item.State == goose.StatePending {
+			return item.Source, nil
+		}
+	}
+	return nil, nil
 }
 
 // adoptLegacyMigrations copies schema_migrations into goose_db_version when
@@ -259,6 +310,7 @@ func adoptLegacyMigrations(pool *sql.DB) error {
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("store: adopt schema_migrations: %w", err)
 	}
+	slog.Info("store migrations adopted schema_migrations", "versions", len(versions))
 	return nil
 }
 

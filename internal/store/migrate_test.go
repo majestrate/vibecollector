@@ -1,11 +1,14 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -104,6 +107,55 @@ func TestReopenDoesNotReapply(t *testing.T) {
 		t.Fatalf("migration reapplied: tstamp %q then %q", appliedAt, again)
 	}
 	assertGooseVersions(t, db.pool, 1, 2, 3, 4, 5)
+}
+
+func TestOpenLogsMigrationStages(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	path := filepath.Join(t.TempDir(), "logs.db")
+	cfg := config.DB{Path: path, BusyTimeout: 5 * time.Second}
+	db, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got := buf.String()
+	for _, want := range []string{
+		`"msg":"store migrations"`,
+		`"msg":"store migration applying"`,
+		`"source":"001_init.sql"`,
+		`"source":"004_read_indexes.sql"`,
+		`"source":"005_api_secret.sql"`,
+		`"msg":"store migration applied"`,
+		`"msg":"store optimize starting"`,
+		`"msg":"store optimize finished"`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %s in logs:\n%s", want, got)
+		}
+	}
+
+	buf.Reset()
+	db, err = Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.pool.Close() })
+	got = buf.String()
+	if !strings.Contains(got, `"msg":"store migrations"`) || !strings.Contains(got, `"current":5`) || !strings.Contains(got, `"target":5`) {
+		t.Fatalf("reopen logs:\n%s", got)
+	}
+	if strings.Contains(got, `"msg":"store migration applying"`) {
+		t.Fatalf("reopen applied a migration:\n%s", got)
+	}
+	if !strings.Contains(got, `"msg":"store optimize starting"`) || !strings.Contains(got, `"msg":"store optimize finished"`) {
+		t.Fatalf("reopen optimize logs:\n%s", got)
+	}
 }
 
 func TestFailedMigrationLeavesPriorVersion(t *testing.T) {

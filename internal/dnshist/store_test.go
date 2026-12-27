@@ -1,10 +1,13 @@
 package dnshist
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"log/slog"
 	"net/netip"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -222,6 +225,53 @@ func TestOpenAdoptsLegacySchema(t *testing.T) {
 	}
 	if _, err := db.BeginSession(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestOpenLogsMigrationStages(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	path := filepath.Join(t.TempDir(), "dns.db")
+	db, err := Open(config.DNS{Database: path, Retention: 168 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got := buf.String()
+	for _, want := range []string{
+		`"msg":"dns migrations"`,
+		`"msg":"dns migration applying"`,
+		`"source":"001_init.sql"`,
+		`"source":"002_read_indexes.sql"`,
+		`"msg":"dns migration applied"`,
+		`"msg":"dns optimize starting"`,
+		`"msg":"dns optimize finished"`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %s in logs:\n%s", want, got)
+		}
+	}
+
+	buf.Reset()
+	db, err = Open(config.DNS{Database: path, Retention: 168 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	got = buf.String()
+	if !strings.Contains(got, `"msg":"dns migrations"`) || !strings.Contains(got, `"current":2`) || !strings.Contains(got, `"target":2`) {
+		t.Fatalf("reopen logs:\n%s", got)
+	}
+	if strings.Contains(got, `"msg":"dns migration applying"`) {
+		t.Fatalf("reopen applied a migration:\n%s", got)
+	}
+	if !strings.Contains(got, `"msg":"dns optimize starting"`) || !strings.Contains(got, `"msg":"dns optimize finished"`) {
+		t.Fatalf("reopen optimize logs:\n%s", got)
 	}
 }
 
