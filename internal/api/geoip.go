@@ -39,6 +39,27 @@ func (s *Server) geoIPRoutes() {
 	s.mux.HandleFunc("POST "+p+"/geoip-backfill", s.handleGeoIPBackfill)
 }
 
+// geoMemo caches GeoIP annotations for the duration of one HTTP response so
+// repeated addresses in talkers, reputation, exporters, and DNS pages hit the
+// MMDB at most once.
+type geoMemo struct {
+	s    *Server
+	seen map[string]geoFields
+}
+
+func (s *Server) newGeoMemo() *geoMemo {
+	return &geoMemo{s: s, seen: make(map[string]geoFields)}
+}
+
+func (m *geoMemo) lookup(ctx context.Context, addr string) geoFields {
+	if got, ok := m.seen[addr]; ok {
+		return got
+	}
+	got := m.s.lookupGeo(ctx, addr)
+	m.seen[addr] = got
+	return got
+}
+
 // lookupGeo returns the GeoIP annotation for addr.
 // A non-global address is skipped and is not looked up.
 // A nil directory returns not_configured. The OTHER sentinel is not passed here.

@@ -1298,6 +1298,7 @@ type exporterBody struct {
 }
 
 func (s *Server) exportersJSON(ctx context.Context, rows []store.ExporterRow) map[string]any {
+	memo := s.newGeoMemo()
 	out := make([]exporterBody, 0, len(rows))
 	for _, row := range rows {
 		body := exporterBody{
@@ -1313,7 +1314,7 @@ func (s *Server) exportersJSON(ctx context.Context, rows []store.ExporterRow) ma
 			GapPackets:      row.GapPackets,
 			GapRecords:      row.GapRecords,
 		}
-		body.geoFields = s.lookupGeo(ctx, row.Exporter)
+		body.geoFields = memo.lookup(ctx, row.Exporter)
 		out = append(out, body)
 	}
 	return map[string]any{"exporters": out}
@@ -1498,6 +1499,7 @@ type talkerBody struct {
 }
 
 func (s *Server) talkersJSON(ctx context.Context, t store.Talkers) map[string]any {
+	memo := s.newGeoMemo()
 	rows := make([]talkerBody, 0, len(t.Rows))
 	for _, row := range t.Rows {
 		body := talkerBody{
@@ -1507,7 +1509,7 @@ func (s *Server) talkersJSON(ctx context.Context, t store.Talkers) map[string]an
 			Flows:   row.Flows,
 		}
 		if row.Addr != "*" {
-			body.geoFields = s.lookupGeo(ctx, row.Addr)
+			body.geoFields = memo.lookup(ctx, row.Addr)
 		}
 		rows = append(rows, body)
 	}
@@ -1572,6 +1574,7 @@ type repBody struct {
 }
 
 func (s *Server) repJSON(ctx context.Context, rep store.Reputation) map[string]any {
+	memo := s.newGeoMemo()
 	rows := make([]repBody, 0, len(rep.Rows))
 	for _, row := range rep.Rows {
 		body := repBody{
@@ -1583,7 +1586,7 @@ func (s *Server) repJSON(ctx context.Context, rep store.Reputation) map[string]a
 			Flows:     row.Flows,
 		}
 		if row.Addr != "*" {
-			body.geoFields = s.lookupGeo(ctx, row.Addr)
+			body.geoFields = memo.lookup(ctx, row.Addr)
 		}
 		rows = append(rows, body)
 	}

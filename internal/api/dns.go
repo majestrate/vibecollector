@@ -426,6 +426,7 @@ func parseDNSAddrFilter(q url.Values, rg dnshist.Range) (dnshist.AddrFilter, err
 }
 
 func (s *Server) dnsClientsJSON(ctx context.Context, rows []dnshist.ClientCount) []map[string]any {
+	memo := s.newGeoMemo()
 	out := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
 		item := map[string]any{
@@ -433,13 +434,14 @@ func (s *Server) dnsClientsJSON(ctx context.Context, rows []dnshist.ClientCount)
 			"queries":   row.Queries,
 			"last_seen": row.LastSeen,
 		}
-		addGeo(item, s.lookupGeo(ctx, row.Addr))
+		addGeo(item, memo.lookup(ctx, row.Addr))
 		out = append(out, item)
 	}
 	return out
 }
 
 func (s *Server) dnsAddrsJSON(ctx context.Context, rows []dnshist.AddrRow) []map[string]any {
+	memo := s.newGeoMemo()
 	out := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
 		item := map[string]any{
@@ -459,13 +461,14 @@ func (s *Server) dnsAddrsJSON(ctx context.Context, rows []dnshist.AddrRow) []map
 		if row.RCode != nil {
 			item["rcode"] = *row.RCode
 		}
-		addGeo(item, s.lookupGeo(ctx, row.Addr))
+		addGeo(item, memo.lookup(ctx, row.Addr))
 		out = append(out, item)
 	}
 	return out
 }
 
 func (s *Server) dnsMessagesJSON(ctx context.Context, rows []dnshist.MessageRow) []map[string]any {
+	memo := s.newGeoMemo()
 	out := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
 		item := map[string]any{
@@ -484,8 +487,8 @@ func (s *Server) dnsMessagesJSON(ctx context.Context, rows []dnshist.MessageRow)
 			"rcode":            row.RCode,
 			"query_message_id": row.QueryMessageID,
 		}
-		addPrefixedGeo(item, "src", s.lookupGeo(ctx, row.Src))
-		addPrefixedGeo(item, "dst", s.lookupGeo(ctx, row.Dst))
+		addPrefixedGeo(item, "src", memo.lookup(ctx, row.Src))
+		addPrefixedGeo(item, "dst", memo.lookup(ctx, row.Dst))
 		out = append(out, item)
 	}
 	return out
@@ -500,15 +503,16 @@ func (s *Server) dnsMessageJSON(ctx context.Context, detail dnshist.MessageDetai
 	if err := json.Unmarshal(raw, &item); err != nil {
 		return map[string]any{}
 	}
-	addPrefixedGeo(item, "src", s.lookupGeo(ctx, detail.Src))
-	addPrefixedGeo(item, "dst", s.lookupGeo(ctx, detail.Dst))
-	item["answers"] = s.dnsRecordsJSON(ctx, detail.Answers)
-	item["authority"] = s.dnsRecordsJSON(ctx, detail.Authority)
-	item["additional"] = s.dnsRecordsJSON(ctx, detail.Additional)
+	memo := s.newGeoMemo()
+	addPrefixedGeo(item, "src", memo.lookup(ctx, detail.Src))
+	addPrefixedGeo(item, "dst", memo.lookup(ctx, detail.Dst))
+	item["answers"] = s.dnsRecordsJSON(ctx, memo, detail.Answers)
+	item["authority"] = s.dnsRecordsJSON(ctx, memo, detail.Authority)
+	item["additional"] = s.dnsRecordsJSON(ctx, memo, detail.Additional)
 	return item
 }
 
-func (s *Server) dnsRecordsJSON(ctx context.Context, rows []dnshist.RecordJSON) []map[string]any {
+func (s *Server) dnsRecordsJSON(ctx context.Context, memo *geoMemo, rows []dnshist.RecordJSON) []map[string]any {
 	out := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
 		item := map[string]any{
@@ -518,7 +522,7 @@ func (s *Server) dnsRecordsJSON(ctx context.Context, rows []dnshist.RecordJSON) 
 			"rdata": row.RData,
 		}
 		if row.RType == "A" || row.RType == "AAAA" {
-			addGeo(item, s.lookupGeo(ctx, row.RData))
+			addGeo(item, memo.lookup(ctx, row.RData))
 		}
 		out = append(out, item)
 	}
@@ -526,6 +530,7 @@ func (s *Server) dnsRecordsJSON(ctx context.Context, rows []dnshist.RecordJSON) 
 }
 
 func (s *Server) dnsEventsJSON(ctx context.Context, rows []dnshist.NameEvent) []map[string]any {
+	memo := s.newGeoMemo()
 	out := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
 		item := map[string]any{
@@ -547,13 +552,14 @@ func (s *Server) dnsEventsJSON(ctx context.Context, rows []dnshist.NameEvent) []
 		if row.QueryMessageID != nil {
 			item["query_message_id"] = *row.QueryMessageID
 		}
-		addPrefixedGeo(item, "src", s.lookupGeo(ctx, row.Src))
+		addPrefixedGeo(item, "src", memo.lookup(ctx, row.Src))
 		out = append(out, item)
 	}
 	return out
 }
 
 func (s *Server) dnsFailuresJSON(ctx context.Context, rows []dnshist.FailureRow) []map[string]any {
+	memo := s.newGeoMemo()
 	out := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
 		item := map[string]any{
@@ -564,8 +570,8 @@ func (s *Server) dnsFailuresJSON(ctx context.Context, rows []dnshist.FailureRow)
 			"src":    row.Src,
 			"dst":    row.Dst,
 		}
-		addPrefixedGeo(item, "src", s.lookupGeo(ctx, row.Src))
-		addPrefixedGeo(item, "dst", s.lookupGeo(ctx, row.Dst))
+		addPrefixedGeo(item, "src", memo.lookup(ctx, row.Src))
+		addPrefixedGeo(item, "dst", memo.lookup(ctx, row.Dst))
 		out = append(out, item)
 	}
 	return out

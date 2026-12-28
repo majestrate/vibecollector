@@ -353,11 +353,12 @@ func listFlowsArgs(f Filter, suffix string, cursorSet int, cur keyCursor, lim in
 		branches = 4
 	}
 	side := listFlowSideArgs(f, suffix, start, end)
-	args := make([]any, 0, branches*(2+len(side)+len(cursor))+1)
+	args := make([]any, 0, branches*(2+len(side)+len(cursor)+1)+1)
 	for i := 0; i < branches; i++ {
 		args = append(args, start, end)
 		args = append(args, side...)
 		args = append(args, cursor...)
+		args = append(args, lim)
 	}
 	return append(args, lim)
 }

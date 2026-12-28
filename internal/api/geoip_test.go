@@ -194,3 +194,31 @@ func geoFlow(start time.Time, src, dst, srcCity, dstCity string, srcLat, dstLat,
 	}
 	return f
 }
+
+type countingGeoIP struct {
+	calls int
+}
+
+func (c *countingGeoIP) Lookup(_ context.Context, ip netip.Addr) enrich.Result {
+	c.calls++
+	return enrich.Result{
+		Provider: enrich.ProviderGeoIP,
+		Kind:     flow.OutcomeValue,
+		Geo:      &enrich.Geo{Country: "US"},
+	}
+}
+
+func TestGeoMemoDeduplicatesPerResponse(t *testing.T) {
+	cg := &countingGeoIP{}
+	s := &Server{geo: cg}
+	memo := s.newGeoMemo()
+	for i := 0; i < 10; i++ {
+		got := memo.lookup(context.Background(), "8.8.8.8")
+		if got.Country != "US" {
+			t.Fatalf("unexpected geo: %+v", got)
+		}
+	}
+	if cg.calls != 1 {
+		t.Fatalf("expected 1 MMDB lookup for 10 repeated IPs, got %d", cg.calls)
+	}
+}

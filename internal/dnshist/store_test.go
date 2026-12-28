@@ -278,8 +278,8 @@ func TestOpenAdoptsLegacySchema(t *testing.T) {
 	if err := db.pool.QueryRow(`SELECT max(version_id) FROM goose_db_version WHERE is_applied = 1`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 3 {
-		t.Fatalf("goose version = %d, want 3", version)
+	if version != 4 {
+		t.Fatalf("goose version = %d, want 4", version)
 	}
 	if _, err := db.BeginSession(context.Background()); err != nil {
 		t.Fatal(err)
@@ -322,7 +322,7 @@ func TestOpenLogsMigrationStages(t *testing.T) {
 	}
 	defer db.Close()
 	got = buf.String()
-	if !strings.Contains(got, `"msg":"dns migrations"`) || !strings.Contains(got, `"current":3`) || !strings.Contains(got, `"target":3`) {
+	if !strings.Contains(got, `"msg":"dns migrations"`) || !strings.Contains(got, `"current":4`) || !strings.Contains(got, `"target":4`) {
 		t.Fatalf("reopen logs:\n%s", got)
 	}
 	if strings.Contains(got, `"msg":"dns migration applying"`) {

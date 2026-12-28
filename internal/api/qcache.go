@@ -49,7 +49,7 @@ func NewQueryCache(ttl time.Duration, entries int) (*Cache, error) {
 // bypass true runs load and does not store the body. Cache-Control no-store uses that.
 // A non-nil error from load, including FilterError and ErrQueryTimeout, is returned
 // and not stored. Concurrent calls for one key share one load.
-// The caller owns the returned slice.
+// Callers must treat the returned slice as read-only.
 func (c *Cache) Do(key string, bypass bool, load func() ([]byte, error)) ([]byte, error) {
 	if bypass {
 		return load()
@@ -65,13 +65,14 @@ func (c *Cache) Do(key string, bypass bool, load func() ([]byte, error)) ([]byte
 		if err != nil {
 			return nil, err
 		}
-		c.entries.Add(key, cacheEntry{body: append([]byte(nil), body...), expiresAt: time.Now().Add(c.ttl)})
-		return body, nil
+		stored := append([]byte(nil), body...)
+		c.entries.Add(key, cacheEntry{body: stored, expiresAt: time.Now().Add(c.ttl)})
+		return stored, nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	return append([]byte(nil), v.([]byte)...), nil
+	return v.([]byte), nil
 }
 
 // Clear drops every stored body.
@@ -93,5 +94,5 @@ func (c *Cache) fresh(key string) ([]byte, bool) {
 		c.entries.Remove(key)
 		return nil, false
 	}
-	return append([]byte(nil), ent.body...), true
+	return ent.body, true
 }

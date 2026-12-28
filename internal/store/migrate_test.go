@@ -31,7 +31,7 @@ func TestOpenAppliesMigrations(t *testing.T) {
 	if got := db.pool.Stats().MaxOpenConnections; got != 4 {
 		t.Fatalf("MaxOpenConnections = %d, want 4", got)
 	}
-	assertGooseVersions(t, db.pool, 1, 2, 3, 4, 5, 6)
+	assertGooseVersions(t, db.pool, 1, 2, 3, 4, 5, 6, 7)
 	if objectExists(t, db, "table", "schema_migrations") {
 		t.Fatal("new database created schema_migrations")
 	}
@@ -108,7 +108,7 @@ func TestReopenDoesNotReapply(t *testing.T) {
 	if again != appliedAt {
 		t.Fatalf("migration reapplied: tstamp %q then %q", appliedAt, again)
 	}
-	assertGooseVersions(t, db.pool, 1, 2, 3, 4, 5, 6)
+	assertGooseVersions(t, db.pool, 1, 2, 3, 4, 5, 6, 7)
 }
 
 func TestOpenLogsMigrationStages(t *testing.T) {
@@ -134,6 +134,7 @@ func TestOpenLogsMigrationStages(t *testing.T) {
 		`"source":"004_read_indexes.sql"`,
 		`"source":"005_api_secret.sql"`,
 		`"source":"006_geo_city_indexes.sql"`,
+		`"source":"007_read_perf_indexes.sql"`,
 		`"msg":"store migration applied"`,
 		`"msg":"store optimize starting"`,
 		`"msg":"store optimize finished"`,
@@ -150,7 +151,7 @@ func TestOpenLogsMigrationStages(t *testing.T) {
 	}
 	t.Cleanup(func() { db.pool.Close() })
 	got = buf.String()
-	if !strings.Contains(got, `"msg":"store migrations"`) || !strings.Contains(got, `"current":6`) || !strings.Contains(got, `"target":6`) {
+	if !strings.Contains(got, `"msg":"store migrations"`) || !strings.Contains(got, `"current":7`) || !strings.Contains(got, `"target":7`) {
 		t.Fatalf("reopen logs:\n%s", got)
 	}
 	if strings.Contains(got, `"msg":"store migration applying"`) {
@@ -171,7 +172,7 @@ func TestFailedMigrationLeavesPriorVersion(t *testing.T) {
 	// In memory, not the next NNN_*.sql file. A broken migration committed to the
 	// tree would make the next open refuse to start.
 	fsys := migrationMap(t)
-	fsys["migrations/007_bad.sql"] = &fstest.MapFile{Data: []byte(`-- +goose Up
+	fsys["migrations/008_bad.sql"] = &fstest.MapFile{Data: []byte(`-- +goose Up
 CREATE TABLE should_roll_back (id INTEGER PRIMARY KEY);
 INSERT INTO should_roll_back (id) VALUES (1);
 NOT VALID SQL;
@@ -183,13 +184,13 @@ NOT VALID SQL;
 	if err == nil {
 		t.Fatal("expected migration error")
 	}
-	assertGooseVersions(t, db.pool, 1, 2, 3, 4, 5, 6)
-	var version7 int
-	if err := db.pool.QueryRow(`SELECT count(*) FROM goose_db_version WHERE version_id = 7 AND is_applied = 1`).Scan(&version7); err != nil {
+	assertGooseVersions(t, db.pool, 1, 2, 3, 4, 5, 6, 7)
+	var version8 int
+	if err := db.pool.QueryRow(`SELECT count(*) FROM goose_db_version WHERE version_id = 8 AND is_applied = 1`).Scan(&version8); err != nil {
 		t.Fatal(err)
 	}
-	if version7 != 0 {
-		t.Fatalf("version 7 recorded %d times", version7)
+	if version8 != 0 {
+		t.Fatalf("version 8 recorded %d times", version8)
 	}
 	if objectExists(t, db, "table", "should_roll_back") {
 		t.Fatal("failed migration left should_roll_back")
@@ -203,7 +204,7 @@ NOT VALID SQL;
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.pool.Close() })
-	assertGooseVersions(t, db.pool, 1, 2, 3, 4, 5, 6)
+	assertGooseVersions(t, db.pool, 1, 2, 3, 4, 5, 6, 7)
 	if objectExists(t, db, "table", "should_roll_back") {
 		t.Fatal("rolled-back table reappeared")
 	}
@@ -262,7 +263,7 @@ func TestOpenAdoptsLegacySchemaMigrations(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.pool.Close() })
-	assertGooseVersions(t, db.pool, 1, 2, 3, 4, 5, 6)
+	assertGooseVersions(t, db.pool, 1, 2, 3, 4, 5, 6, 7)
 	if !objectExists(t, db, "table", "flows") {
 		t.Fatal("legacy flows table missing")
 	}
