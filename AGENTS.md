@@ -56,7 +56,7 @@ Cache enrichment results in memory. Give each provider its own TTL. Collapse con
 
 ## Repository layout
 
-- `docs/` holds human-readable documentation for people operating VibeCollector.
+- `docs/` holds human-readable documentation for people operating VibeCollector. DO NOT MODIFY.
 - `agents/` holds markdown for AI agents: the implementation plan, design notes, and review write-ups.
 - `AGENTS.md` (this file) is the standing product requirements. Read it before changing the project.
 
