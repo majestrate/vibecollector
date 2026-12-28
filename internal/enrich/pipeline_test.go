@@ -80,13 +80,14 @@ func three(fn func(context.Context, netip.Addr) Result) []Provider {
 
 func runFlows(t *testing.T, p *Pipeline, sink flow.Sink, flows ...flow.Flow) {
 	t.Helper()
-	in := make(chan flow.Flow)
+	in := make(chan *flow.Flow)
 	errc := make(chan error, 1)
 	go func() {
 		errc <- p.Run(context.Background(), in, sink)
 	}()
-	for _, f := range flows {
-		in <- f
+	for i := range flows {
+		f := flows[i]
+		in <- &f
 	}
 	close(in)
 	if err := <-errc; err != nil {
@@ -367,9 +368,11 @@ func TestCancelSubmitsBufferedFlows(t *testing.T) {
 	p, _ := testPipeline(t, three(nil), enrichCfg(time.Hour, time.Second))
 	sink := &memSink{}
 	ctx, cancel := context.WithCancel(context.Background())
-	in := make(chan flow.Flow, 2)
-	in <- basicFlow("10.1.0.1", "10.1.0.2")
-	in <- basicFlow("10.2.0.1", "10.2.0.2")
+	in := make(chan *flow.Flow, 2)
+	f1 := basicFlow("10.1.0.1", "10.1.0.2")
+	f2 := basicFlow("10.2.0.1", "10.2.0.2")
+	in <- &f1
+	in <- &f2
 	errc := make(chan error, 1)
 	go func() {
 		errc <- p.Run(ctx, in, sink)
@@ -393,7 +396,7 @@ func TestCancelSubmitsBufferedFlows(t *testing.T) {
 func TestRunReturnsNilOnCancel(t *testing.T) {
 	p, _ := testPipeline(t, three(nil), enrichCfg(time.Hour, time.Second))
 	ctx, cancel := context.WithCancel(context.Background())
-	in := make(chan flow.Flow)
+	in := make(chan *flow.Flow)
 	errc := make(chan error, 1)
 	go func() {
 		errc <- p.Run(ctx, in, &memSink{})
@@ -415,9 +418,12 @@ func TestCancelDrainsGlobalIPFlowsWithoutTimeout(t *testing.T) {
 	}), enrichCfg(time.Hour, time.Second))
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	in := make(chan flow.Flow, 2)
-	in <- basicFlow("1.1.1.1", "8.8.8.8")
-	in <- basicFlow("9.9.9.9", "1.0.0.1")
+	in := make(chan *flow.Flow, 3)
+	f1 := basicFlow("1.1.1.1", "8.8.8.8")
+	f2 := basicFlow("9.9.9.9", "1.0.0.1")
+	in <- nil
+	in <- &f1
+	in <- &f2
 	close(in)
 	sink := &memSink{}
 	if err := p.Run(ctx, in, sink); err != nil {

@@ -32,6 +32,7 @@ import (
 	"github.com/majestrate/vibecollector/internal/sequence"
 	"github.com/majestrate/vibecollector/internal/store"
 	"github.com/majestrate/vibecollector/internal/template"
+	"github.com/majestrate/vibecollector/internal/utils"
 	"github.com/majestrate/vibecollector/internal/version"
 	"github.com/majestrate/vibecollector/ui"
 )
@@ -106,14 +107,6 @@ func run(cfg *config.Config) int {
 		slog.Error("sweeper", "err", err)
 		return 1
 	}
-	var vacuumer *store.Vacuumer
-	if cfg.DB.VacuumInterval > 0 {
-		vacuumer, err = store.NewVacuumer(db, cfg.DB)
-		if err != nil {
-			slog.Error("vacuum", "err", err)
-			return 1
-		}
-	}
 	session, err := newSession(cfg, counters)
 	if err != nil {
 		slog.Error("session", "err", err)
@@ -181,16 +174,6 @@ func run(cfg *config.Config) int {
 			}
 		}
 	}
-	var dnsVacuumer *dnshist.Vacuumer
-	if cfg.DB.VacuumInterval > 0 && dnsDB != nil {
-		dnsVacuumer, err = dnshist.NewVacuumer(dnsDB, cfg.DB.VacuumInterval)
-		if err != nil {
-			slog.Error("dns vacuum", "err", err)
-			_ = dnsDB.Close()
-			closeEnrich(asnDB, geoDB)
-			return 1
-		}
-	}
 	// Not a child of the pipeline context: canceling HTTP must not drop the drain.
 	httpCtx, httpCancel := context.WithCancel(context.Background())
 	defer httpCancel()
@@ -198,7 +181,7 @@ func run(cfg *config.Config) int {
 	// main owns the flow queue. Decode workers send on it and do not call Submit.
 	// Pipeline.Run is the only Submit caller.
 	datagrams := make(chan ingest.Datagram, cfg.UDP.DatagramQueue)
-	flows := make(chan flow.Flow, cfg.UDP.FlowQueue)
+	flows := make(chan *flow.Flow, cfg.UDP.FlowQueue)
 
 	// readerCtx closes the socket. pipeCtx stays live across the datagram
 	// drain so decoded flows already in the queue are still enriched.
@@ -236,18 +219,17 @@ func run(cfg *config.Config) int {
 		defer sweeperWG.Done()
 		sweeperErr = sweeper.Run(sweeperCtx)
 	}()
-	if vacuumer != nil {
+	if cfg.DB.VacuumInterval > 0 {
+		passes := []vacuumPass{
+			{errMsg: "sqlite vacuum", run: db.VacuumIfNeeded},
+		}
+		if dnsDB != nil {
+			passes = append(passes, vacuumPass{errMsg: "dns vacuum", run: dnsDB.VacuumIfNeeded})
+		}
 		vacuumWG.Add(1)
 		go func() {
 			defer vacuumWG.Done()
-			_ = vacuumer.Run(vacuumCtx)
-		}()
-	}
-	if dnsVacuumer != nil {
-		vacuumWG.Add(1)
-		go func() {
-			defer vacuumWG.Done()
-			_ = dnsVacuumer.Run(vacuumCtx)
+			_ = runScheduledVacuums(vacuumCtx, cfg.DB.VacuumInterval, passes)
 		}()
 	}
 	drainWG.Add(1)
@@ -372,12 +354,38 @@ func run(cfg *config.Config) int {
 	dnsCancel()
 	dnsWG.Wait()
 	if dnsDB != nil {
+		if err := dnsDB.Checkpoint(); err != nil {
+			slog.Error("dns checkpoint", "err", err)
+			exit = 1
+		}
 		if err := dnsDB.Close(); err != nil {
 			slog.Error("dns database", "err", err)
 			exit = 1
 		}
 	}
 	return exit
+}
+
+type vacuumPass struct {
+	errMsg string
+	run    func(context.Context) error
+}
+
+// runScheduledVacuums runs each pass sequentially on interval so the flow and
+// DNS databases never execute VACUUM concurrently. An error from one pass is
+// logged and does not prevent subsequent passes or future intervals from running.
+func runScheduledVacuums(ctx context.Context, interval time.Duration, passes []vacuumPass) error {
+	return utils.RunVacuumLoop(ctx, interval, func(ctx context.Context) error {
+		for _, pass := range passes {
+			if ctx.Err() != nil {
+				return nil
+			}
+			if err := pass.run(ctx); err != nil && ctx.Err() == nil {
+				slog.Error(pass.errMsg, "err", err)
+			}
+		}
+		return nil
+	}, "vacuum")
 }
 
 // newPipeline builds the GeoIP and ASN providers, the reputation stub, and their caches.
@@ -625,7 +633,7 @@ func newSession(cfg *config.Config, counters *obs.Counters) (*decode.Session, er
 // The send is non-blocking so a stalled enrich queue cannot stall the socket.
 // Submit is not called. SubmitDelta takes the packet delta and each gap.
 // accept, when non-nil, replaces Session.Accept. Production passes nil.
-func decodeWorker(session *decode.Session, in <-chan ingest.Datagram, flows chan<- flow.Flow, sink flow.Sink, counters *obs.Counters, order *ipOrder, accept func(ingest.Datagram)) {
+func decodeWorker(session *decode.Session, in <-chan ingest.Datagram, flows chan<- *flow.Flow, sink flow.Sink, counters *obs.Counters, order *ipOrder, accept func(ingest.Datagram)) {
 	if accept == nil {
 		accept = func(d ingest.Datagram) {
 			deliver(session, d, flows, sink, counters)
@@ -704,12 +712,13 @@ func (o *ipOrder) release(ip netip.Addr) {
 	o.mu.Unlock()
 }
 
-func deliver(session *decode.Session, d ingest.Datagram, flows chan<- flow.Flow, sink flow.Sink, counters *obs.Counters) {
+func deliver(session *decode.Session, d ingest.Datagram, flows chan<- *flow.Flow, sink flow.Sink, counters *obs.Counters) {
 	decoded, delta, gaps := session.Accept(d)
 	var dropped uint64
-	for _, f := range decoded {
+	for i := range decoded {
+		f := decoded[i]
 		select {
-		case flows <- f:
+		case flows <- &f:
 		default:
 			dropped++
 		}
@@ -742,7 +751,7 @@ func (discardSink) SubmitDelta(flow.ExporterDelta) {}
 // A second signal returns false and the process exits 1. When the 5s budget
 // fires first, the pipeline is cancelled and shutdown still returns true so
 // the writer can flush what was submitted.
-func shutdown(readerCancel, pipeCancel context.CancelFunc, flows chan flow.Flow, drain, pipe *sync.WaitGroup, sig <-chan os.Signal) bool {
+func shutdown(readerCancel, pipeCancel context.CancelFunc, flows chan *flow.Flow, drain, pipe *sync.WaitGroup, sig <-chan os.Signal) bool {
 	readerCancel()
 	timedOut, signaled := waitStop(drain, sig)
 	if signaled {

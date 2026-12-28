@@ -44,7 +44,7 @@ type Writer struct {
 	batch    int
 	interval time.Duration
 
-	flows  chan flow.Flow
+	flows  chan *flow.Flow
 	deltas chan flow.ExporterDelta
 
 	mu      sync.Mutex
@@ -84,7 +84,7 @@ func NewWriter(db *DB, cfg config.DB, counters *obs.Counters) (*Writer, error) {
 		counters: counters,
 		batch:    cfg.BatchSize,
 		interval: cfg.BatchInterval,
-		flows:    make(chan flow.Flow, writerQueue),
+		flows:    make(chan *flow.Flow, writerQueue),
 		deltas:   make(chan flow.ExporterDelta, deltaQueue),
 		pending:  make(map[deltaKey]flow.ExporterDelta),
 	}, nil
@@ -99,8 +99,9 @@ func NewWriter(db *DB, cfg config.DB, counters *obs.Counters) (*Writer, error) {
 // flows ErrQueueFull refused.
 func (w *Writer) Submit(flows []flow.Flow) error {
 	for i := range flows {
+		f := flows[i]
 		select {
-		case w.flows <- flows[i]:
+		case w.flows <- &f:
 		default:
 			return flow.ErrQueueFull
 		}
@@ -162,17 +163,24 @@ func (w *Writer) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			batch = append(batch, drainFlows(w.flows)...)
-			return w.flush(batch)
+			err := w.flush(batch)
+			clear(batch)
+			return err
 		case f := <-w.flows:
-			batch = append(batch, f)
+			if f == nil {
+				continue
+			}
+			batch = append(batch, *f)
 			if len(batch) >= w.batch {
 				_ = w.flush(batch)
+				clear(batch)
 				batch = batch[:0]
 				resetTimer(timer, w.interval)
 			}
 		case <-ticks:
 			if len(batch) > 0 || w.hasDeltas() {
 				_ = w.flush(batch)
+				clear(batch)
 				batch = batch[:0]
 			}
 			resetTimer(timer, w.interval)
@@ -258,12 +266,14 @@ func deltaKeyOf(d flow.ExporterDelta) deltaKey {
 	return deltaKey{exporter: d.Exporter.Unmap().String(), domain: d.Domain, version: d.Version}
 }
 
-func drainFlows(ch <-chan flow.Flow) []flow.Flow {
+func drainFlows(ch <-chan *flow.Flow) []flow.Flow {
 	var out []flow.Flow
 	for {
 		select {
 		case f := <-ch:
-			out = append(out, f)
+			if f != nil {
+				out = append(out, *f)
+			}
 		default:
 			return out
 		}

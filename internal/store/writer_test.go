@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -48,6 +49,35 @@ func TestNewWriterRejects(t *testing.T) {
 	}
 	if n := len(flowArgs(&flow.Flow{}, nil)); n != 59 {
 		t.Fatalf("flow args %d", n)
+	}
+}
+
+func TestWriterQueueFootprint(t *testing.T) {
+	db, err := Open(config.DB{Path: filepath.Join(t.TempDir(), "fp.db"), BusyTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	counters := obs.NewCounters()
+
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	w, err := NewWriter(db, config.DB{BatchSize: 100, BatchInterval: time.Second}, counters)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	runtime.KeepAlive(w)
+
+	// 80,000 pointer slots occupy ~640 KiB (plus ~2 MiB delta queue), far below
+	// the ~96 MiB required by value-typed chan flow.Flow.
+	if after.HeapAlloc > before.HeapAlloc {
+		delta := after.HeapAlloc - before.HeapAlloc
+		if delta > 8<<20 {
+			t.Fatalf("NewWriter idle heap growth = %d bytes, want <= 8 MiB", delta)
+		}
 	}
 }
 
@@ -604,8 +634,8 @@ func TestQueuesHold240000(t *testing.T) {
 		t.Fatal("Submit incremented a drop counter", snap[obs.DroppedEnrichQueue], snap[obs.DroppedWriterQueue])
 	}
 	// The next flow after both queues are full is counted by the pipeline.
-	one := make(chan flow.Flow, 1)
-	one <- flow.Flow{}
+	one := make(chan *flow.Flow, 1)
+	one <- &flow.Flow{}
 	close(one)
 	if err := queuePipeline(t, counters).Run(context.Background(), one, w); err != nil {
 		t.Fatal(err)
@@ -702,19 +732,7 @@ func avgFlowBytes(t *testing.T, db *DB) (float64, bool) {
 	var bytes sql.NullFloat64
 	err := db.pool.QueryRow(`SELECT SUM(pgsize) FROM dbstat
 		WHERE name = 'flows'
-		   OR name = 'idx_flows_start'
-		   OR name = 'idx_flows_src'
-		   OR name = 'idx_flows_dst'
-		   OR name = 'idx_flows_exporter'
-		   OR name = 'idx_flows_proto'
-		   OR name = 'idx_flows_src_port'
-		   OR name = 'idx_flows_dst_port'
-		   OR name = 'idx_flows_src_country'
-		   OR name = 'idx_flows_dst_country'
-		   OR name = 'idx_flows_src_asn'
-		   OR name = 'idx_flows_dst_asn'
-		   OR name = 'idx_flows_bgp_src_as'
-		   OR name = 'idx_flows_bgp_dst_as'`).Scan(&bytes)
+		   OR name LIKE 'idx_flows_%'`).Scan(&bytes)
 	if err != nil || !bytes.Valid {
 		t.Logf("dbstat: %v", err)
 		return 0, false

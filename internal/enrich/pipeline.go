@@ -67,18 +67,18 @@ func NewPipeline(providers []Provider, caches map[ProviderName]*Cache, cfg confi
 	return &Pipeline{prov: prov, caches: caches, cfg: cfg, counters: counters}, nil
 }
 
-// Run reads decoded flows from in, fills SrcEnrich and DstEnrich, and
-// Submits each flow to sink. Run is the only caller of flow.Sink.Submit.
-// Decode workers do not call it. Four workers run until ctx is cancelled or
-// in is closed. Cancellation still submits flows already buffered on in,
-// then returns nil. For each endpoint, Run calls Classify. A scope other than
-// global sets all three outcomes to skipped and does not call Lookup.
-// Otherwise it calls GeoIP, ASN, and reputation in that order.
-// A provider error, a timeout, or no_data still Submits the flow.
-// Submit returning ErrQueueFull increments dropped_writer_queue and drops
-// that flow. A full flow queue is not this counter. Run does not return
-// ErrQueueFull to main.
-func (p *Pipeline) Run(ctx context.Context, in <-chan flow.Flow, sink flow.Sink) error {
+// Run reads decoded flow pointers from in, fills SrcEnrich and DstEnrich, and
+// Submits each flow to sink. Nil pointers received from in are ignored. Run is
+// the only caller of flow.Sink.Submit. Decode workers do not call it. Four
+// workers run until ctx is cancelled or in is closed. Cancellation still
+// submits flows already buffered on in, then returns nil. For each endpoint,
+// Run calls Classify. A scope other than global sets all three outcomes to
+// skipped and does not call Lookup. Otherwise it calls GeoIP, ASN, and
+// reputation in that order. A provider error, a timeout, or no_data still
+// Submits the flow. Submit returning ErrQueueFull increments
+// dropped_writer_queue and drops that flow. A full flow queue is not this
+// counter. Run does not return ErrQueueFull to main.
+func (p *Pipeline) Run(ctx context.Context, in <-chan *flow.Flow, sink flow.Sink) error {
 	var wg sync.WaitGroup
 	wg.Add(enrichWorkers)
 	for i := 0; i < enrichWorkers; i++ {
@@ -91,7 +91,7 @@ func (p *Pipeline) Run(ctx context.Context, in <-chan flow.Flow, sink flow.Sink)
 	return nil
 }
 
-func (p *Pipeline) worker(ctx context.Context, in <-chan flow.Flow, sink flow.Sink) {
+func (p *Pipeline) worker(ctx context.Context, in <-chan *flow.Flow, sink flow.Sink) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -114,7 +114,7 @@ func (p *Pipeline) worker(ctx context.Context, in <-chan flow.Flow, sink flow.Si
 	}
 }
 
-func (p *Pipeline) drainQueued(ctx context.Context, in <-chan flow.Flow, sink flow.Sink) {
+func (p *Pipeline) drainQueued(ctx context.Context, in <-chan *flow.Flow, sink flow.Sink) {
 	for {
 		select {
 		case f, ok := <-in:
@@ -133,10 +133,13 @@ func (p *Pipeline) drainQueued(ctx context.Context, in <-chan flow.Flow, sink fl
 	}
 }
 
-func (p *Pipeline) submitOne(ctx context.Context, f flow.Flow, sink flow.Sink) {
+func (p *Pipeline) submitOne(ctx context.Context, f *flow.Flow, sink flow.Sink) {
+	if f == nil {
+		return
+	}
 	f.SrcEnrich = p.annotate(ctx, f.Src)
 	f.DstEnrich = p.annotate(ctx, f.Dst)
-	if err := sink.Submit([]flow.Flow{f}); errors.Is(err, flow.ErrQueueFull) {
+	if err := sink.Submit([]flow.Flow{*f}); errors.Is(err, flow.ErrQueueFull) {
 		_ = p.counters.Add(obs.DroppedWriterQueue, 1)
 	}
 }

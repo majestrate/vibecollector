@@ -17,7 +17,7 @@ import (
 func TestShutdownDrainsQueuedFlows(t *testing.T) {
 	pipe := testShutdownPipe(t)
 	sink := &countSink{}
-	flows := make(chan flow.Flow, 2)
+	flows := make(chan *flow.Flow, 2)
 	flows <- shutdownFlow("10.0.0.1", "10.0.0.2")
 	flows <- shutdownFlow("10.0.0.3", "10.0.0.4")
 	pipeCtx, pipeCancel := context.WithCancel(context.Background())
@@ -42,7 +42,7 @@ func TestShutdownDrainsQueuedFlows(t *testing.T) {
 func TestShutdownBudgetSubmitsQueuedFlow(t *testing.T) {
 	pipe := testShutdownPipe(t)
 	sink := &countSink{}
-	flows := make(chan flow.Flow, 1)
+	flows := make(chan *flow.Flow, 1)
 	flows <- shutdownFlow("10.1.0.1", "10.1.0.2")
 	pipeCtx, pipeCancel := context.WithCancel(context.Background())
 	var pipeWG sync.WaitGroup
@@ -98,8 +98,8 @@ func testShutdownPipe(t *testing.T) *enrich.Pipeline {
 	return p
 }
 
-func shutdownFlow(src, dst string) flow.Flow {
-	return flow.Flow{
+func shutdownFlow(src, dst string) *flow.Flow {
+	return &flow.Flow{
 		Src:              netip.MustParseAddr(src),
 		Dst:              netip.MustParseAddr(dst),
 		Packets:          1,

@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/binary"
 	"net/netip"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -20,7 +21,7 @@ func TestDecodeWorkerRecordsDelta(t *testing.T) {
 	session, counters := testSession(t)
 	sink := &recSink{}
 	in := make(chan ingest.Datagram, 1)
-	flows := make(chan flow.Flow, 1)
+	flows := make(chan *flow.Flow, 1)
 	in <- ingest.Datagram{
 		Payload:    v5One(42),
 		Src:        netip.MustParseAddr("192.0.2.9"),
@@ -48,7 +49,7 @@ func TestDecodeWorkerDropsFullFlowQueue(t *testing.T) {
 	sink := &recSink{}
 	in := make(chan ingest.Datagram, 1)
 	// Unbuffered and unread: every non-blocking send drops.
-	flows := make(chan flow.Flow)
+	flows := make(chan *flow.Flow)
 	in <- ingest.Datagram{
 		Payload:    v5One(7),
 		Src:        netip.MustParseAddr("192.0.2.9"),
@@ -70,7 +71,7 @@ func TestDecodeWorkerDropsFullFlowQueue(t *testing.T) {
 func TestDecodeWorkerDrainsUntilClose(t *testing.T) {
 	session, counters := testSession(t)
 	in := make(chan ingest.Datagram, 1)
-	flows := make(chan flow.Flow, 1)
+	flows := make(chan *flow.Flow, 1)
 	done := make(chan struct{})
 	go func() {
 		decodeWorker(session, in, flows, discardSink{}, counters, newIPOrder(), nil)
@@ -220,4 +221,22 @@ func v5One(pkts uint32) []byte {
 	binary.BigEndian.PutUint32(b[8:12], 1_700_000_000)
 	binary.BigEndian.PutUint32(b[24+16:24+20], pkts)
 	return b
+}
+
+func TestFlowChannelFootprint(t *testing.T) {
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	flows := make(chan *flow.Flow, 200000)
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	runtime.KeepAlive(flows)
+
+	// 200,000 pointer slots occupy ~1.6 MiB vs ~240 MiB for chan flow.Flow.
+	if after.HeapAlloc > before.HeapAlloc {
+		delta := after.HeapAlloc - before.HeapAlloc
+		if delta > 8<<20 {
+			t.Fatalf("200k flow channel heap growth = %d bytes, want <= 8 MiB", delta)
+		}
+	}
 }
