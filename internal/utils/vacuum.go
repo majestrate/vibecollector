@@ -35,6 +35,12 @@ type VacuumRequest struct {
 	Poll time.Duration
 	// Every is how often progress logs while the phase stays the same.
 	Every time.Duration
+	// MinFreeRatio is the minimum freelist_count / page_count ratio required
+	// before VACUUM runs. Zero or negative runs VACUUM unconditionally. When
+	// positive and the database has fewer free pages than MinFreeRatio,
+	// Vacuum logs Name plus " vacuum skipped" and returns nil without
+	// rebuilding the file.
+	MinFreeRatio float64
 }
 
 // Vacuum rebuilds the database file and returns free pages to the operating system.
@@ -42,13 +48,16 @@ type VacuumRequest struct {
 // runs VACUUM as the only connection. Callers that hold a share on Gate wait
 // until Vacuum returns. ctx cancel while waiting returns that error and does
 // not start VACUUM. Cancel during VACUUM is passed to the statement.
-// A nil Pool or Gate returns an error. When free space on the database volume
-// is known and is less than the size of the database file, Vacuum returns an
-// error and does not run the statement. A free-space error is logged and
-// VACUUM still runs. While the statement runs, Vacuum samples the approximate
-// phase and logs Name plus " vacuum progress" when that phase changes, and on
-// the heartbeat period while the phase stays the same. A nil error means
-// SQLite finished the rebuild. Rows are unchanged.
+// A nil Pool or Gate returns an error. When req.MinFreeRatio is positive and
+// freelist_count / page_count is below that threshold (or freelist_count is
+// zero), Vacuum skips rebuilding and returns nil. When free space on the
+// database volume is known and is less than the size of the database file,
+// Vacuum returns an error and does not run the statement. A free-space error
+// is logged and VACUUM still runs. While the statement runs, Vacuum samples
+// the approximate phase and logs Name plus " vacuum progress" when that phase
+// changes, and on the heartbeat period while the phase stays the same. A nil
+// error means SQLite finished the rebuild or skipped it below MinFreeRatio.
+// Rows are unchanged.
 func Vacuum(ctx context.Context, req VacuumRequest) error {
 	if req.Pool == nil || req.Gate == nil {
 		return fmt.Errorf("%s: nil db", req.ErrPrefix)
@@ -61,6 +70,34 @@ func Vacuum(ctx context.Context, req VacuumRequest) error {
 		return fmt.Errorf("%s: vacuum stat: %w", req.ErrPrefix, err)
 	}
 	before := info.Size()
+	if err := req.Gate.Lock(ctx); err != nil {
+		return err
+	}
+	defer req.Gate.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if req.MinFreeRatio > 0 {
+		var pageCount, freelistCount int64
+		if err := req.Pool.QueryRowContext(ctx, `PRAGMA page_count`).Scan(&pageCount); err != nil {
+			return fmt.Errorf("%s: vacuum page_count: %w", req.ErrPrefix, err)
+		}
+		if err := req.Pool.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&freelistCount); err != nil {
+			return fmt.Errorf("%s: vacuum freelist_count: %w", req.ErrPrefix, err)
+		}
+		ratio := 0.0
+		if pageCount > 0 {
+			ratio = float64(freelistCount) / float64(pageCount)
+		}
+		if freelistCount == 0 || ratio < req.MinFreeRatio {
+			slog.Info(req.Name+" vacuum skipped",
+				"page_count", pageCount,
+				"freelist_count", freelistCount,
+				"free_ratio", ratio,
+				"min_free_ratio", req.MinFreeRatio)
+			return nil
+		}
+	}
 	freeFn := req.FreeBytes
 	if freeFn == nil {
 		freeFn = FreeBytes
@@ -72,13 +109,6 @@ func Vacuum(ctx context.Context, req VacuumRequest) error {
 		} else if free < uint64(before) {
 			return fmt.Errorf("%s: vacuum needs %d bytes free, have %d", req.ErrPrefix, before, free)
 		}
-	}
-	if err := req.Gate.Lock(ctx); err != nil {
-		return err
-	}
-	defer req.Gate.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
 	}
 
 	req.Pool.SetMaxIdleConns(0)

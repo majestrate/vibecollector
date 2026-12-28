@@ -31,7 +31,7 @@ func TestOpenAppliesMigrations(t *testing.T) {
 	if got := db.pool.Stats().MaxOpenConnections; got != 4 {
 		t.Fatalf("MaxOpenConnections = %d, want 4", got)
 	}
-	assertGooseVersions(t, db.pool, 1, 2, 3, 4, 5, 6, 7)
+	assertGooseVersions(t, db.pool, 1, 2, 3, 4, 5, 6, 7, 8)
 	if objectExists(t, db, "table", "schema_migrations") {
 		t.Fatal("new database created schema_migrations")
 	}
@@ -59,20 +59,25 @@ func TestOpenAppliesMigrations(t *testing.T) {
 	}
 	for _, index := range []string{
 		"idx_flows_start",
-		"idx_flows_src",
-		"idx_flows_dst",
-		"idx_flows_exporter",
-		"idx_flows_proto",
-		"idx_flows_src_port",
-		"idx_flows_dst_port",
-		"idx_flows_src_country",
-		"idx_flows_dst_country",
-		"idx_flows_src_city",
-		"idx_flows_dst_city",
-		"idx_flows_src_asn",
-		"idx_flows_dst_asn",
-		"idx_flows_bgp_src_as",
-		"idx_flows_bgp_dst_as",
+		"idx_flows_src_keyset",
+		"idx_flows_dst_keyset",
+		"idx_flows_exporter_keyset",
+		"idx_flows_proto_keyset",
+		"idx_flows_src_port_keyset",
+		"idx_flows_dst_port_keyset",
+		"idx_flows_src_country_keyset",
+		"idx_flows_dst_country_keyset",
+		"idx_flows_src_city_keyset",
+		"idx_flows_dst_city_keyset",
+		"idx_flows_src_asn_keyset",
+		"idx_flows_dst_asn_keyset",
+		"idx_flows_bgp_src_as_keyset",
+		"idx_flows_bgp_dst_as_keyset",
+		"idx_flows_src_rep",
+		"idx_flows_dst_rep",
+		"idx_flows_src_region",
+		"idx_flows_dst_region",
+		"idx_flows_sampled",
 	} {
 		if !objectExists(t, db, "index", index) {
 			t.Errorf("missing index %s", index)
@@ -108,7 +113,7 @@ func TestReopenDoesNotReapply(t *testing.T) {
 	if again != appliedAt {
 		t.Fatalf("migration reapplied: tstamp %q then %q", appliedAt, again)
 	}
-	assertGooseVersions(t, db.pool, 1, 2, 3, 4, 5, 6, 7)
+	assertGooseVersions(t, db.pool, 1, 2, 3, 4, 5, 6, 7, 8)
 }
 
 func TestOpenLogsMigrationStages(t *testing.T) {
@@ -135,6 +140,7 @@ func TestOpenLogsMigrationStages(t *testing.T) {
 		`"source":"005_api_secret.sql"`,
 		`"source":"006_geo_city_indexes.sql"`,
 		`"source":"007_read_perf_indexes.sql"`,
+		`"source":"008_drop_redundant_flow_indexes.sql"`,
 		`"msg":"store migration applied"`,
 		`"msg":"store optimize starting"`,
 		`"msg":"store optimize finished"`,
@@ -151,7 +157,7 @@ func TestOpenLogsMigrationStages(t *testing.T) {
 	}
 	t.Cleanup(func() { db.pool.Close() })
 	got = buf.String()
-	if !strings.Contains(got, `"msg":"store migrations"`) || !strings.Contains(got, `"current":7`) || !strings.Contains(got, `"target":7`) {
+	if !strings.Contains(got, `"msg":"store migrations"`) || !strings.Contains(got, `"current":8`) || !strings.Contains(got, `"target":8`) {
 		t.Fatalf("reopen logs:\n%s", got)
 	}
 	if strings.Contains(got, `"msg":"store migration applying"`) {
@@ -172,7 +178,7 @@ func TestFailedMigrationLeavesPriorVersion(t *testing.T) {
 	// In memory, not the next NNN_*.sql file. A broken migration committed to the
 	// tree would make the next open refuse to start.
 	fsys := migrationMap(t)
-	fsys["migrations/008_bad.sql"] = &fstest.MapFile{Data: []byte(`-- +goose Up
+	fsys["migrations/009_bad.sql"] = &fstest.MapFile{Data: []byte(`-- +goose Up
 CREATE TABLE should_roll_back (id INTEGER PRIMARY KEY);
 INSERT INTO should_roll_back (id) VALUES (1);
 NOT VALID SQL;
@@ -184,13 +190,13 @@ NOT VALID SQL;
 	if err == nil {
 		t.Fatal("expected migration error")
 	}
-	assertGooseVersions(t, db.pool, 1, 2, 3, 4, 5, 6, 7)
-	var version8 int
-	if err := db.pool.QueryRow(`SELECT count(*) FROM goose_db_version WHERE version_id = 8 AND is_applied = 1`).Scan(&version8); err != nil {
+	assertGooseVersions(t, db.pool, 1, 2, 3, 4, 5, 6, 7, 8)
+	var version9 int
+	if err := db.pool.QueryRow(`SELECT count(*) FROM goose_db_version WHERE version_id = 9 AND is_applied = 1`).Scan(&version9); err != nil {
 		t.Fatal(err)
 	}
-	if version8 != 0 {
-		t.Fatalf("version 8 recorded %d times", version8)
+	if version9 != 0 {
+		t.Fatalf("version 9 recorded %d times", version9)
 	}
 	if objectExists(t, db, "table", "should_roll_back") {
 		t.Fatal("failed migration left should_roll_back")
@@ -204,7 +210,7 @@ NOT VALID SQL;
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.pool.Close() })
-	assertGooseVersions(t, db.pool, 1, 2, 3, 4, 5, 6, 7)
+	assertGooseVersions(t, db.pool, 1, 2, 3, 4, 5, 6, 7, 8)
 	if objectExists(t, db, "table", "should_roll_back") {
 		t.Fatal("rolled-back table reappeared")
 	}
@@ -263,7 +269,7 @@ func TestOpenAdoptsLegacySchemaMigrations(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.pool.Close() })
-	assertGooseVersions(t, db.pool, 1, 2, 3, 4, 5, 6, 7)
+	assertGooseVersions(t, db.pool, 1, 2, 3, 4, 5, 6, 7, 8)
 	if !objectExists(t, db, "table", "flows") {
 		t.Fatal("legacy flows table missing")
 	}
@@ -309,6 +315,87 @@ func TestSecondPooledConnectionPragmas(t *testing.T) {
 	}
 	if busyMS != int(busy.Milliseconds()) {
 		t.Fatalf("busy_timeout = %d, want %d", busyMS, busy.Milliseconds())
+	}
+	var tempStore, cacheSize, walAuto int
+	if err := second.QueryRowContext(ctx, `PRAGMA temp_store`).Scan(&tempStore); err != nil {
+		t.Fatal(err)
+	}
+	if tempStore != 1 {
+		t.Fatalf("temp_store = %d, want 1 (FILE)", tempStore)
+	}
+	if err := second.QueryRowContext(ctx, `PRAGMA cache_size`).Scan(&cacheSize); err != nil {
+		t.Fatal(err)
+	}
+	if cacheSize != -16000 {
+		t.Fatalf("cache_size = %d, want -16000", cacheSize)
+	}
+	if err := second.QueryRowContext(ctx, `PRAGMA wal_autocheckpoint`).Scan(&walAuto); err != nil {
+		t.Fatal(err)
+	}
+	if walAuto != 1000 {
+		t.Fatalf("wal_autocheckpoint = %d, want 1000", walAuto)
+	}
+	if db.maxIdle != 1 {
+		t.Fatalf("maxIdle = %d, want 1", db.maxIdle)
+	}
+}
+
+func TestMigration008DropsRedundantFlowIndexes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "indexes.db")
+	db, err := Open(config.DB{Path: path, BusyTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	dropped := []string{
+		"idx_flows_src",
+		"idx_flows_dst",
+		"idx_flows_exporter",
+		"idx_flows_proto",
+		"idx_flows_src_port",
+		"idx_flows_dst_port",
+		"idx_flows_src_country",
+		"idx_flows_dst_country",
+		"idx_flows_src_city",
+		"idx_flows_dst_city",
+		"idx_flows_src_asn",
+		"idx_flows_dst_asn",
+		"idx_flows_bgp_src_as",
+		"idx_flows_bgp_dst_as",
+	}
+	for _, idx := range dropped {
+		if objectExists(t, db, "index", idx) {
+			t.Errorf("redundant index %s still exists after migration 008", idx)
+		}
+	}
+
+	kept := []string{
+		"idx_flows_start",
+		"idx_flows_src_keyset",
+		"idx_flows_dst_keyset",
+		"idx_flows_exporter_keyset",
+		"idx_flows_proto_keyset",
+		"idx_flows_src_port_keyset",
+		"idx_flows_dst_port_keyset",
+		"idx_flows_src_country_keyset",
+		"idx_flows_dst_country_keyset",
+		"idx_flows_src_city_keyset",
+		"idx_flows_dst_city_keyset",
+		"idx_flows_src_asn_keyset",
+		"idx_flows_dst_asn_keyset",
+		"idx_flows_bgp_src_as_keyset",
+		"idx_flows_bgp_dst_as_keyset",
+		"idx_flows_src_rep",
+		"idx_flows_dst_rep",
+		"idx_flows_src_region",
+		"idx_flows_dst_region",
+		"idx_flows_sampled",
+	}
+	for _, idx := range kept {
+		if !objectExists(t, db, "index", idx) {
+			t.Errorf("required index %s missing after migration 008", idx)
+		}
 	}
 }
 

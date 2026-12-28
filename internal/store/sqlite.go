@@ -30,7 +30,7 @@ const (
 	// poolConns is the open-connection limit Open sets and Vacuum restores.
 	poolConns = 4
 	// poolIdle is the idle-connection limit Open sets and Vacuum restores.
-	poolIdle = 2
+	poolIdle = 1
 )
 
 // DB is the opened pool. Writer, Sweeper, Query, and Vacuum use it.
@@ -70,11 +70,11 @@ type DB struct {
 }
 
 // Open opens or creates the SQLite database at cfg.Path, runs migrations,
-// prepares every statement in sql/, and sets the pool to 4 connections and 2
-// idle connections. cfg.BusyTimeout is the lock wait placed on
+// prepares every statement in sql/, and sets the pool to 4 connections and 1
+// idle connection. cfg.BusyTimeout is the lock wait placed on
 // every connection as busy_timeout, in milliseconds. Every connection uses
 // the DSN pragmas: journal_mode=WAL, that busy_timeout, synchronous=NORMAL,
-// foreign_keys=ON, temp_store=MEMORY, cache_size=-64000,
+// foreign_keys=ON, temp_store=FILE, cache_size=-16000,
 // mmap_size=268435456, and wal_autocheckpoint=1000. A one-shot Exec after
 // sql.Open would set those on only one connection of the pool. Open does
 // not bind a socket.
@@ -153,8 +153,8 @@ func dsn(filePath string, busy time.Duration) string {
 		"&_pragma=busy_timeout(" + strconv.FormatInt(busy.Milliseconds(), 10) + ")" +
 		"&_pragma=synchronous(NORMAL)" +
 		"&_pragma=foreign_keys(1)" +
-		"&_pragma=temp_store(MEMORY)" +
-		"&_pragma=cache_size(-64000)" +
+		"&_pragma=temp_store(FILE)" +
+		"&_pragma=cache_size(-16000)" +
 		"&_pragma=mmap_size(268435456)" +
 		"&_pragma=wal_autocheckpoint(1000)"
 }

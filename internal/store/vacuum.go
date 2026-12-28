@@ -67,10 +67,12 @@ func (db *DB) connContext(ctx context.Context) (*sql.Conn, func(), error) {
 	return conn, done, nil
 }
 
+const periodicVacuumMinFreeRatio = 0.10
+
 // runVacuum is the VACUUM call the timer uses.
 // Tests replace it to count passes without rebuilding a database.
 var runVacuum = func(ctx context.Context, db *DB) error {
-	return db.Vacuum(ctx)
+	return db.VacuumIfNeeded(ctx)
 }
 
 // vacuumExec runs the VACUUM statement. Tests replace it to hold the
@@ -102,6 +104,19 @@ var vacuumProgressEvery = 10 * time.Second
 // seconds while the phase stays the same. A nil error means SQLite finished
 // the rebuild. Rows are unchanged.
 func (db *DB) Vacuum(ctx context.Context) error {
+	return db.vacuum(ctx, 0)
+}
+
+// VacuumIfNeeded rebuilds the database file only when at least 10% of its
+// pages are on SQLite's freelist. When freelist_count is zero or below that
+// ratio, it logs sqlite vacuum skipped and returns nil without rewriting the
+// database. All locking, cancellation, disk-space, and progress behavior
+// otherwise matches Vacuum. A nil db returns ErrNilDep.
+func (db *DB) VacuumIfNeeded(ctx context.Context) error {
+	return db.vacuum(ctx, periodicVacuumMinFreeRatio)
+}
+
+func (db *DB) vacuum(ctx context.Context, minFreeRatio float64) error {
 	if db == nil || db.pool == nil {
 		return fmt.Errorf("%w: db", ErrNilDep)
 	}
@@ -115,10 +130,11 @@ func (db *DB) Vacuum(ctx context.Context) error {
 		Exec: func(ctx context.Context) error {
 			return vacuumExec(ctx, db)
 		},
-		Name:      "sqlite",
-		ErrPrefix: "store",
-		Poll:      vacuumProgressInterval,
-		Every:     vacuumProgressEvery,
+		Name:         "sqlite",
+		ErrPrefix:    "store",
+		Poll:         vacuumProgressInterval,
+		Every:        vacuumProgressEvery,
+		MinFreeRatio: minFreeRatio,
 	})
 }
 

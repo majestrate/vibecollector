@@ -166,3 +166,54 @@ func TestVacuumerInterval(t *testing.T) {
 		t.Fatal(n.Load())
 	}
 }
+
+func TestVacuumIfNeededSkipsCleanAndReclaimsFragmented(t *testing.T) {
+	db := openVacuumDB(t)
+	// Migration 008 drops 14 indexes, leaving free pages on a freshly migrated
+	// database; compact once to start from a genuinely clean 0-freelist file.
+	if err := db.Vacuum(context.Background()); err != nil {
+		t.Fatalf("baseline Vacuum: %v", err)
+	}
+
+	prev := vacuumExec
+	var runs atomic.Int32
+	var tempStoreSeen atomic.Int32
+	vacuumExec = func(ctx context.Context, d *DB) error {
+		runs.Add(1)
+		var ts int
+		if err := d.pool.QueryRowContext(ctx, `PRAGMA temp_store`).Scan(&ts); err != nil {
+			return err
+		}
+		tempStoreSeen.Store(int32(ts))
+		_, err := d.pool.ExecContext(ctx, "VACUUM")
+		return err
+	}
+	t.Cleanup(func() { vacuumExec = prev })
+
+	// Clean DB has 0 freelist pages; VacuumIfNeeded must skip without running VACUUM.
+	if err := db.VacuumIfNeeded(context.Background()); err != nil {
+		t.Fatalf("clean VacuumIfNeeded: %v", err)
+	}
+	if runs.Load() != 0 {
+		t.Fatalf("VacuumIfNeeded ran %d times on clean DB, want 0", runs.Load())
+	}
+
+	// Fragment DB above 10% free pages; VacuumIfNeeded must run and reclaim.
+	dirtyFreelist(t, db)
+	if err := db.VacuumIfNeeded(context.Background()); err != nil {
+		t.Fatalf("fragmented VacuumIfNeeded: %v", err)
+	}
+	if runs.Load() != 1 {
+		t.Fatalf("VacuumIfNeeded ran %d times on fragmented DB, want 1", runs.Load())
+	}
+	if tempStoreSeen.Load() != 1 {
+		t.Fatalf("vacuum connection temp_store = %d, want 1 (FILE)", tempStoreSeen.Load())
+	}
+	var free int
+	if err := db.pool.QueryRow(`PRAGMA freelist_count`).Scan(&free); err != nil {
+		t.Fatal(err)
+	}
+	if free != 0 {
+		t.Fatalf("freelist_count after VacuumIfNeeded = %d, want 0", free)
+	}
+}
