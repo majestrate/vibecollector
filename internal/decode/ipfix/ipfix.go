@@ -163,6 +163,12 @@ func (p *parser) decode() ([]flow.Flow, flow.ExporterDelta, *template.Pending, e
 		case id < 256:
 			p.countOnce(obs.ReservedSet, 1)
 		default:
+			if len(dataSets) == 0 && p.templates != nil {
+				if _, ok := p.templates.Get(template.Key{Exporter: p.exporter, Domain: p.domain, Version: 10, ID: id}); ok {
+					p.dataSet(setRef{id: id, off: off, body: body})
+					break
+				}
+			}
 			dataSets = append(dataSets, setRef{id: id, off: off, body: body})
 		}
 		off = end
@@ -189,6 +195,11 @@ func (p *parser) templateSet(body []byte, options bool) {
 		tid := binary.BigEndian.Uint16(body[0:2])
 		fc := binary.BigEndian.Uint16(body[2:4])
 		if fc == 0 {
+			if tid == 0 {
+				// Template ID 0 is not a valid withdrawal; trailing zero bytes are Set padding.
+				p.notePad(body)
+				return
+			}
 			// Field count 0 is 4 bytes. The options scope count is not present.
 			body = body[4:]
 			p.withdrawRecord(options, tid)
@@ -352,10 +363,12 @@ func (p *parser) dataSet(s setRef) {
 		v, used, ok := readValues(tpl, body)
 		if !ok || used <= 0 {
 			// The length prefix ran past the set. The record count is unknown.
+			p.markBad()
 			p.markUnsized()
 			return
 		}
 		if used > len(body) {
+			p.markBad()
 			p.markUnsized()
 			return
 		}
@@ -600,7 +613,16 @@ func sysUpAbs(initMs uint64, switched uint32, export time.Time, maxAge time.Dura
 	var bestDist time.Duration
 	found := false
 	for n := int64(-1); n <= 2; n++ {
-		ms := int64(initMs) + int64(switched) + n*(1<<32)
+		var ms int64
+		if n >= 0 {
+			add := uint64(switched) + uint64(n)*(1<<32)
+			if initMs > uint64(math.MaxInt64)-add {
+				continue
+			}
+			ms = int64(initMs + add)
+		} else {
+			ms = int64(initMs) - (1 << 32) + int64(switched)
+		}
 		cand := time.UnixMilli(ms).UTC()
 		d := absDur(cand.Sub(export))
 		if d > maxAge {
@@ -656,7 +678,7 @@ func recordSuppliesN(v values) bool {
 		return true
 	}
 	if v.selected != nil && v.selectedPkts != nil && *v.selected > 0 {
-		return (*v.selected+*v.selectedPkts) / *v.selected > 1
+		return *v.selectedPkts >= *v.selected
 	}
 	return false
 }
@@ -695,20 +717,22 @@ func soleScope(facts map[string]sampling.Sample, prefix string) (string, bool) {
 	return found, true
 }
 
-// scopeName maps a v9 scope field type. IPFIX scope fields use the same key
-// strings. These numbers are not IANA element IDs.
+// scopeName maps IPFIX IANA scope IEs (RFC 7011 §3.4.2.2) and v9 scope
+// numbers (1..5) to sampling scope keys.
 func scopeName(typ uint16, v uint64) (string, bool) {
 	switch typ {
-	case 1:
+	case 1, 143, 144, 149:
 		return "device", true
-	case 2:
+	case 2, 10:
 		return "if:" + strconv.FormatUint(v, 10), true
-	case 3:
+	case 3, 141:
 		return "linecard:" + strconv.FormatUint(v, 10), true
 	case 4:
 		return "cache:" + strconv.FormatUint(v, 10), true
-	case 5:
+	case 5, 145:
 		return "template:" + strconv.FormatUint(v, 10), true
+	case 302:
+		return "sampler:" + strconv.FormatUint(v, 10), true
 	default:
 		return "", false
 	}
@@ -722,6 +746,9 @@ func (p *parser) finishSequence() error {
 	if p.retry {
 		if st, id, ok := takeArmed(p.exporter); ok {
 			if p.unsized {
+				if p.prefix > 0 {
+					addHoldPrefix(id, p.prefix)
+				}
 				return nil
 			}
 			dropHoldID(id)
@@ -1041,12 +1068,12 @@ func applyField(v *values, typ uint16, raw []byte) {
 			v.endAbs.microS, v.endAbs.microF = s, f
 		}
 	case decode.FlowStartMilliseconds:
-		if x, ok := readUint(raw); ok && len(raw) == 8 && !v.startAbs.hasMilli {
+		if x, ok := readUint(raw); ok && len(raw) == 8 && x <= uint64(math.MaxInt64) && !v.startAbs.hasMilli {
 			v.startAbs.hasMilli = true
 			v.startAbs.milli = x
 		}
 	case decode.FlowEndMilliseconds:
-		if x, ok := readUint(raw); ok && len(raw) == 8 && !v.endAbs.hasMilli {
+		if x, ok := readUint(raw); ok && len(raw) == 8 && x <= uint64(math.MaxInt64) && !v.endAbs.hasMilli {
 			v.endAbs.hasMilli = true
 			v.endAbs.milli = x
 		}
@@ -1174,6 +1201,9 @@ func takeField(f template.Field, rec []byte, off int) ([]byte, int, bool) {
 }
 
 func parseSpecifiers(body []byte, n int) ([]template.Field, []byte, bool) {
+	if n < 0 || len(body) < n*4 {
+		return nil, body, false
+	}
 	fields := make([]template.Field, 0, n)
 	for i := 0; i < n; i++ {
 		if len(body) < 4 {
@@ -1316,6 +1346,9 @@ func clampWindow(t, received time.Time, maxAge, skew time.Duration) (time.Time, 
 }
 
 func absDur(d time.Duration) time.Duration {
+	if d == math.MinInt64 {
+		return math.MaxInt64
+	}
 	if d < 0 {
 		return -d
 	}
@@ -1415,6 +1448,15 @@ func dropHoldID(id uint64) {
 	stateMu.Lock()
 	defer stateMu.Unlock()
 	delete(byID, id)
+}
+
+func addHoldPrefix(id uint64, delta uint32) {
+	stateMu.Lock()
+	defer stateMu.Unlock()
+	if st, ok := byID[id]; ok {
+		st.prefix += delta
+		byID[id] = st
+	}
 }
 
 func retainHolds(ip netip.Addr, live []uint64) {

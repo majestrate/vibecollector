@@ -5,4 +5,4 @@
 package version
 
 // Version is the project version. The default is the release version.
-var Version = "0.1.1"
+var Version = "0.1.2"

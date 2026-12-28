@@ -210,9 +210,12 @@ func (s *Server) revokeFamilyLocked(family string) {
 }
 
 func (s *Server) sweepLocked(now time.Time) {
+	liveFamilies := make(map[string]bool)
 	for k, rec := range s.access {
 		if !now.Before(rec.exp) {
 			delete(s.access, k)
+		} else if rec.family != "" {
+			liveFamilies[rec.family] = true
 		}
 	}
 	for k, rec := range s.refresh {
@@ -220,6 +223,13 @@ func (s *Server) sweepLocked(now time.Time) {
 			continue
 		}
 		if !now.Before(rec.exp) {
+			delete(s.refresh, k)
+		} else if rec.family != "" {
+			liveFamilies[rec.family] = true
+		}
+	}
+	for k, rec := range s.refresh {
+		if rec.successor != "" && (!liveFamilies[rec.family] || !now.Before(rec.exp)) {
 			delete(s.refresh, k)
 		}
 	}

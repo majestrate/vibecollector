@@ -30,12 +30,13 @@ type Pending struct {
 // Caps are per exporter IP and global. Methods are safe for concurrent use.
 // Session still serializes one exporter's Accept around Put and List.
 type Hold struct {
-	mu     sync.Mutex
-	per    int
-	global int
-	next   uint64
-	q      map[netip.Addr][]Pending
-	n      int
+	mu      sync.Mutex
+	per     int
+	global  int
+	next    uint64
+	q       map[netip.Addr][]Pending
+	n       int
+	evicted []uint64
 }
 
 // NewHold returns an empty buffer. perExporter and global are the caps.
@@ -141,10 +142,24 @@ func (h *Hold) DropExporter(ip netip.Addr) int {
 	return n
 }
 
+// TakeEvicted returns and clears the IDs of entries evicted by cap drops in Put.
+// Session calls this to release parser hold state for cross-exporter global evictions.
+func (h *Hold) TakeEvicted() []uint64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.evicted) == 0 {
+		return nil
+	}
+	out := h.evicted
+	h.evicted = nil
+	return out
+}
+
 // dropOne removes the oldest entry for ip, or the globally oldest entry when
 // ip's queue is empty. The call holds h.mu.
 func (h *Hold) dropOne(ip netip.Addr) bool {
 	if len(h.q[ip]) > 0 {
+		h.evicted = append(h.evicted, h.q[ip][0].ID)
 		h.removeAt(ip, 0)
 		return true
 	}
@@ -164,6 +179,7 @@ func (h *Hold) dropOne(ip netip.Addr) bool {
 	if !found {
 		return false
 	}
+	h.evicted = append(h.evicted, oldestID)
 	h.removeAt(oldestIP, 0)
 	return true
 }

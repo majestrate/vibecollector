@@ -144,3 +144,69 @@ func nullIfEmpty(s string) any {
 	}
 	return s
 }
+
+func TestGeoIPBackfillNoDataIdempotent(t *testing.T) {
+	db := openQueryDB(t, 6*time.Hour)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Minute).Add(-10 * time.Minute)
+	insertGeoIPFlow(t, db, now, "1.1.1.1", "8.8.8.8", "no_data", "no_data", "", "")
+	window := ASNBackfillWindow{Start: now.Add(-time.Hour), End: now.Add(time.Hour)}
+	stats, err := db.ApplyGeoIPBackfill(ctx, window, []GeoIPFill{
+		{Addr: "1.1.1.1", Outcome: "no_data"},
+		{Addr: "8.8.8.8", Outcome: "no_data"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.SrcRows != 0 || stats.DstRows != 0 {
+		t.Fatalf("unchanged no_data rows reported as updated: %+v", stats)
+	}
+}
+
+func TestDBCloseDoesNotPanicOnLaterCalls(t *testing.T) {
+	db := openQueryDB(t, 6*time.Hour)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.OAuthSecretOK(context.Background(), "a", "b"); err == nil {
+		t.Fatal("expected error after Close")
+	}
+}
+
+func TestASNsFlowsDoesNotLeakPeerASN(t *testing.T) {
+	db := openQueryDB(t, 6*time.Hour)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Minute).Add(-10 * time.Minute)
+	_, err := db.pool.ExecContext(ctx, `INSERT INTO flows(
+		flow_start_ms, flow_end_ms, received_ms, time_source, clock_clamped,
+		exporter, domain, version, src, dst, dst_port, packets, octets,
+		counter_semantics, octet_semantics, sampled,
+		src_scope, dst_scope, src_geo_outcome, dst_geo_outcome,
+		src_asn_outcome, src_asn, dst_asn_outcome, dst_asn,
+		src_rep_outcome, dst_rep_outcome
+	) VALUES (?,?,?,?,0, ?,?,?,?,?,?,?,?, 'delta','ip',0, 'global','global','no_data','no_data', 'value',?, 'value',?, 'not_configured','not_configured')`,
+		now.UnixMilli(), now.UnixMilli(), now.UnixMilli(), "receive",
+		"192.0.2.1", 0, 5, "1.1.1.1", "8.8.8.8", 443, 5, 500, 64500, 64501,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, err := NewQuery(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asn := uint32(64500)
+	port := uint16(443)
+	res, err := q.ASNs(ctx, Filter{
+		Start: now.Add(-time.Minute),
+		End:   now.Add(time.Minute),
+		ASN:   &asn,
+		Port:  &port,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Rows) != 1 || res.Rows[0].ASN != 64500 {
+		t.Fatalf("expected only ASN 64500, got %+v", res.Rows)
+	}
+}

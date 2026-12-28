@@ -19,8 +19,8 @@ WHERE m.ts >= ? AND m.ts < ?
   AND (
     ? = ''
     OR (? = 1 AND (
-      EXISTS (SELECT 1 FROM dns_question q WHERE q.message_id = m.id AND q.name LIKE ?)
-      OR EXISTS (SELECT 1 FROM dns_record r WHERE r.message_id = m.id AND r.name LIKE ?)
+      EXISTS (SELECT 1 FROM dns_question q WHERE q.message_id = m.id AND q.name LIKE ? ESCAPE '\')
+      OR EXISTS (SELECT 1 FROM dns_record r WHERE r.message_id = m.id AND r.name LIKE ? ESCAPE '\')
     ))
     OR (? = 0 AND (
       EXISTS (SELECT 1 FROM dns_question q WHERE q.message_id = m.id AND q.name = ?)

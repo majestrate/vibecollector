@@ -1,3 +1,4 @@
+#!/bin/sh
 # postinstall.sh  (deb: $1 = configure|abort-upgrade|...)
 set -e
 

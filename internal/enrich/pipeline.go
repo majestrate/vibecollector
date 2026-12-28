@@ -96,11 +96,17 @@ func (p *Pipeline) worker(ctx context.Context, in <-chan flow.Flow, sink flow.Si
 		select {
 		case <-ctx.Done():
 			// Both arms can be ready. Take what is already buffered before
-			// returning, or those flows never reach Submit.
-			p.drainQueued(ctx, in, sink)
+			// returning, or those flows never reach Submit. Use a fresh context
+			// so Cache.Get does not immediately fail every global IP with timeout.
+			p.drainQueued(context.Background(), in, sink)
 			return
 		case f, ok := <-in:
 			if !ok {
+				return
+			}
+			if ctx.Err() != nil {
+				p.submitOne(context.Background(), f, sink)
+				p.drainQueued(context.Background(), in, sink)
 				return
 			}
 			p.submitOne(ctx, f, sink)
@@ -113,6 +119,11 @@ func (p *Pipeline) drainQueued(ctx context.Context, in <-chan flow.Flow, sink fl
 		select {
 		case f, ok := <-in:
 			if !ok {
+				return
+			}
+			if ctx.Err() != nil {
+				p.submitOne(context.Background(), f, sink)
+				p.drainQueued(context.Background(), in, sink)
 				return
 			}
 			p.submitOne(ctx, f, sink)

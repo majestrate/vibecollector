@@ -75,14 +75,14 @@ export function lookupASN(ip: string): Promise<ASNHit | null> {
   const query = new URLSearchParams({ ip });
   const request = apiSend("/asn", { query }).then(
     ({ status, body }) => {
-      flight.delete(ip);
+      if (flight.get(ip) === request) flight.delete(ip);
       if (started !== epoch) return null;
       const parsed = parseASN(status, body);
       if (parsed !== undefined) done.set(ip, parsed);
       return parsed ?? null;
     },
     () => {
-      flight.delete(ip);
+      if (flight.get(ip) === request) flight.delete(ip);
       return null;
     },
   );

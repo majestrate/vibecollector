@@ -279,14 +279,16 @@ func (q *Query) Messages(ctx context.Context, f MessageFilter) (MessagePage, err
 			paired = 0
 		}
 	}
-	name := f.Name
+	name := strings.TrimSpace(f.Name)
 	suffix := 0
 	like := ""
 	exact := ""
 	if name != "" {
-		if strings.HasPrefix(name, ".") {
+		if name == "." {
+			exact = "."
+		} else if strings.HasPrefix(name, ".") {
 			suffix = 1
-			like = "%" + name
+			like = "%" + escapeLike(CanonicalName(name))
 		} else {
 			exact = CanonicalName(name)
 		}
@@ -295,8 +297,8 @@ func (q *Query) Messages(ctx context.Context, f MessageFilter) (MessagePage, err
 	if f.QType != nil {
 		qtype = int(*f.QType)
 	}
-	start := f.Start.UTC().Format(time.RFC3339Nano)
-	end := f.End.UTC().Format(time.RFC3339Nano)
+	start := formatTS(f.Start)
+	end := formatTS(f.End)
 	var rows *gatedRows
 	switch {
 	case f.Src != "":
@@ -485,7 +487,7 @@ func (q *Query) Names(ctx context.Context, r Range, qtype *uint16, iface string,
 		qt = int(*qtype)
 	}
 	rows, err := q.db.stmtQuery(ctx, q.db.stmts.listNames,
-		r.Start.UTC().Format(time.RFC3339Nano), r.End.UTC().Format(time.RFC3339Nano),
+		formatTS(r.Start), formatTS(r.End),
 		iface, iface, qt, qt, limit)
 	if err != nil {
 		return nil, err
@@ -511,7 +513,7 @@ func (q *Query) NameHistory(ctx context.Context, r Range, name string, limit int
 	}
 	name = CanonicalName(name)
 	rows, err := q.db.stmtQuery(ctx, q.db.stmts.nameHistory,
-		r.Start.UTC().Format(time.RFC3339Nano), r.End.UTC().Format(time.RFC3339Nano), name, name, limit)
+		formatTS(r.Start), formatTS(r.End), name, name, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -571,8 +573,8 @@ func (q *Query) Clients(ctx context.Context, r Range, iface string, limit int) (
 	if limit <= 0 {
 		limit = 100
 	}
-	start := r.Start.UTC().Format(time.RFC3339Nano)
-	end := r.End.UTC().Format(time.RFC3339Nano)
+	start := formatTS(r.Start)
+	end := formatTS(r.End)
 	var rows *gatedRows
 	var err error
 	if iface != "" {
@@ -608,7 +610,7 @@ func (q *Query) Failures(ctx context.Context, r Range, iface string, limit int, 
 		return page, err
 	}
 	rows, err := q.db.stmtQuery(ctx, q.db.stmts.listFailures,
-		r.Start.UTC().Format(time.RFC3339Nano), r.End.UTC().Format(time.RFC3339Nano),
+		formatTS(r.Start), formatTS(r.End),
 		cursorSet, cursorID, iface, iface, limit+1)
 	if err != nil {
 		return page, err
@@ -664,7 +666,7 @@ func (q *Query) Addrs(ctx context.Context, f AddrFilter) (AddrPage, error) {
 		qtype = int(*f.QType)
 	}
 	rows, err := q.db.stmtQuery(ctx, q.db.stmts.listAddrs,
-		f.Start.UTC().Format(time.RFC3339Nano), f.End.UTC().Format(time.RFC3339Nano),
+		formatTS(f.Start), formatTS(f.End),
 		family, first, last,
 		cursorSet, cursorID,
 		section, section, section,
@@ -778,4 +780,9 @@ func typeNameNull(n sql.NullInt64) string {
 		return ""
 	}
 	return TypeName(uint16(n.Int64))
+}
+
+func escapeLike(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
 }

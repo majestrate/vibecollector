@@ -79,12 +79,12 @@ export function lookupProtocolName(number: number): Promise<string | null> {
   const started = epoch;
   const pending = fetchName("/protocol", { number: String(number) }).then(
     (name) => {
-      protoFlight.delete(number);
+      if (protoFlight.get(number) === pending) protoFlight.delete(number);
       if (started === epoch) protoDone.set(number, name);
       return name;
     },
     () => {
-      protoFlight.delete(number);
+      if (protoFlight.get(number) === pending) protoFlight.delete(number);
       return null;
     },
   );
@@ -108,12 +108,12 @@ export function lookupServiceName(port: number, protocol: string): Promise<strin
   const started = epoch;
   const pending = fetchName("/service", { port: String(port), protocol }).then(
     (name) => {
-      svcFlight.delete(key);
+      if (svcFlight.get(key) === pending) svcFlight.delete(key);
       if (started === epoch) svcDone.set(key, name);
       return name;
     },
     () => {
-      svcFlight.delete(key);
+      if (svcFlight.get(key) === pending) svcFlight.delete(key);
       return null;
     },
   );

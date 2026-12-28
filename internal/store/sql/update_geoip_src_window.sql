@@ -8,3 +8,9 @@ UPDATE flows SET
 WHERE src_geo_outcome IN ('not_configured','no_data','error')
   AND src IN (SELECT addr FROM geoip_fill)
   AND flow_start_ms >= ? AND flow_start_ms < ?
+  AND (src_geo_outcome IS NOT (SELECT outcome FROM geoip_fill WHERE addr = flows.src)
+    OR src_country IS NOT (SELECT country FROM geoip_fill WHERE addr = flows.src)
+    OR src_region IS NOT (SELECT region FROM geoip_fill WHERE addr = flows.src)
+    OR src_city IS NOT (SELECT city FROM geoip_fill WHERE addr = flows.src)
+    OR src_lat IS NOT (SELECT lat FROM geoip_fill WHERE addr = flows.src)
+    OR src_lon IS NOT (SELECT lon FROM geoip_fill WHERE addr = flows.src))

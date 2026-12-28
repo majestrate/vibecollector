@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -59,5 +60,45 @@ func TestDocumentRoundTrip(t *testing.T) {
 	nilDoc, err := Document(nil)
 	if err != nil || nilDoc != "" {
 		t.Fatal("nil document", err, nilDoc)
+	}
+}
+
+func TestDefaultIgnoresWorkingDirTOML(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "vibecollector.toml"), []byte("[http]\nlisten = \"10.0.0.1:9999\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(old) }()
+	cfg, err := Default()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.HTTP.Listen == "10.0.0.1:9999" {
+		t.Fatalf("Default() read ./vibecollector.toml: %s", cfg.HTTP.Listen)
+	}
+}
+
+func TestDNSRetentionZeroRejectedAndWildcardListenIssuer(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "bad.toml")
+	if err := os.WriteFile(p, []byte("[dns]\nretention = \"0s\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(Flags{ConfigPath: p}); !errors.Is(err, ErrBadConfig) {
+		t.Fatalf("expected ErrBadConfig for dns.retention=0s, got %v", err)
+	}
+	cfg, err := Load(Flags{HTTP: ":8080"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.OAuth2.Issuer != "" {
+		t.Fatalf("expected empty issuer for wildcard :8080, got %q", cfg.OAuth2.Issuer)
 	}
 }

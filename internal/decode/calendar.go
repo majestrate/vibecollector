@@ -246,7 +246,7 @@ func civilAt(y int, m time.Month, d, h, mi, s int, loc *time.Location, limit tim
 	if earliest.After(limit) {
 		return chosen, nil
 	}
-	_, off0 := earliest.Zone()
+	_, off0 := earliest.In(loc).Zone()
 	_, offL := limit.In(loc).Zone()
 	if off0 == offL && limit.Sub(earliest) < time.Hour {
 		return chosen, nil
@@ -285,7 +285,9 @@ func nextInterval(cur time.Time, n int, unit, tz string) (time.Time, error) {
 		return time.Time{}, err
 	}
 	if b.After(cur) {
-		return b, nil
+		if prev, err := FloorInterval(b.Add(-time.Minute), n, unit, tz); err == nil && prev.Equal(cur) {
+			return b, nil
+		}
 	}
 	step := cur
 	for i := 0; i < minutes+180; i++ {

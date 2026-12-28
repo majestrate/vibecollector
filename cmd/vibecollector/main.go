@@ -256,9 +256,20 @@ func run(cfg *config.Config) int {
 		err := reader.Run(readerCtx, datagrams)
 		close(datagrams)
 		if err != nil {
-			fatalc <- err
+			slog.Error("udp", "err", err)
+			select {
+			case fatalc <- err:
+			default:
+			}
 		}
 	}()
+	if cfg.UDP.TemplateIdle > 0 {
+		drainWG.Add(1)
+		go func() {
+			defer drainWG.Done()
+			runTemplateReaper(readerCtx, session, cfg.UDP.TemplateIdle, counters)
+		}()
+	}
 	for i := 0; i < 2; i++ {
 		drainWG.Add(1)
 		go func() {
@@ -313,8 +324,7 @@ func run(cfg *config.Config) int {
 		if !shutdown(readerCancel, pipeCancel, flows, &drainWG, &pipeWG, sig) {
 			return 1
 		}
-	case err := <-fatalc:
-		slog.Error("udp", "err", err)
+	case <-fatalc:
 		if !shutdown(readerCancel, pipeCancel, flows, &drainWG, &pipeWG, sig) {
 			return 1
 		}
@@ -336,10 +346,6 @@ func run(cfg *config.Config) int {
 		slog.Error("writer", "err", writerErr)
 		exit = 1
 	}
-	if err := db.Checkpoint(); err != nil {
-		slog.Error("checkpoint", "err", err)
-		exit = 1
-	}
 	httpCancel()
 	httpDone := make(chan struct{})
 	go func() {
@@ -350,6 +356,14 @@ func run(cfg *config.Config) int {
 	case <-httpDone:
 	case <-time.After(5 * time.Second):
 		slog.Error("http shutdown timed out")
+	}
+	if err := db.Checkpoint(); err != nil {
+		slog.Error("checkpoint", "err", err)
+		exit = 1
+	}
+	if err := db.Close(); err != nil {
+		slog.Error("database", "err", err)
+		exit = 1
 	}
 	if err := closeEnrichErr(asnDB, geoDB); err != nil {
 		slog.Error("enrich database", "err", err)
@@ -772,5 +786,32 @@ func waitStop(wg *sync.WaitGroup, sig <-chan os.Signal) (timedOut, signaled bool
 	case <-sig:
 		slog.Error("shutdown signal")
 		return false, true
+	}
+}
+
+func runTemplateReaper(ctx context.Context, session *decode.Session, idle time.Duration, counters *obs.Counters) {
+	if session == nil || idle <= 0 {
+		return
+	}
+	interval := 30 * time.Second
+	if idle < interval {
+		interval = idle
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-t.C:
+			expired, err := session.ExpireIdle(now.UTC(), idle)
+			if err != nil {
+				slog.Error("template reaper", "err", err)
+				continue
+			}
+			if len(expired) > 0 && counters != nil {
+				counters.Add(obs.TemplateIdleExpired, uint64(len(expired)))
+			}
+		}
 	}
 }

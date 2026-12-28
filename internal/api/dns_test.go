@@ -162,3 +162,52 @@ func dnsResponseBytes(id uint16, name string, addr netip.Addr) []byte {
 	b = append(b, 0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 1, 0x2c, 0, byte(len(raw)))
 	return append(b, raw...)
 }
+
+func TestDNSNameHistoryQueryParam(t *testing.T) {
+	s, _ := newAPI(t, "/api/v1", "s3cret")
+	tok := pkceToken(t, s)
+	auth := map[string]string{"Authorization": "Bearer " + tok}
+
+	hist, err := dnshist.Open(config.DNS{Database: filepath.Join(t.TempDir(), "dns.db"), Retention: 168 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hist.Close()
+	ctx := context.Background()
+	if _, err := hist.BeginSession(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 27, 14, 18, 0, 0, time.UTC)
+	rootQ := []byte{0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1}
+	msg, err := dnshist.Parse(rootQ)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hist.Write(ctx, dnshist.Event{
+		Time: now, Iface: "lo", IPVer: 4, Proto: "udp",
+		Src: netip.MustParseAddr("127.0.0.1"), SrcPort: 54321,
+		Dst: netip.MustParseAddr("127.0.0.53"), DstPort: 53, Message: &msg,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dq, err := dnshist.NewQuery(hist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetDNS(dq)
+
+	rr := call(s, http.MethodGet, "/api/v1/dns/names?name=.&start=2026-12-27T14:00:00Z&end=2026-12-27T15:00:00Z", nil, auth)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("root name history query param got %d: %s", rr.Code, rr.Body.String())
+	}
+	var out struct {
+		Name   string `json:"name"`
+		Events []any  `json:"events"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Name != "." || len(out.Events) != 1 {
+		t.Fatalf("unexpected root history: %+v", out)
+	}
+}

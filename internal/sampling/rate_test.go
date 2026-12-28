@@ -144,3 +144,11 @@ func sameU64(a, b *uint64) bool {
 	}
 	return *a == *b
 }
+
+func TestResolveNoUint64Overflow(t *testing.T) {
+	half := uint64(1) << 63
+	out := Rate(Input{Selected: &half, SelectedPackets: &half})
+	if !out.Sampled || out.SamplingInterval == nil || *out.SamplingInterval != 2 {
+		t.Fatalf("overflowed: %+v", out)
+	}
+}

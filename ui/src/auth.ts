@@ -101,7 +101,11 @@ export function consumeReturn(): string {
  */
 export function setAuthError(message: string): void {
   if (typeof sessionStorage === "undefined") return;
-  sessionStorage.setItem(AUTH_ERROR_KEY, message);
+  try {
+    sessionStorage.setItem(AUTH_ERROR_KEY, message);
+  } catch {
+    // Storage unavailable or full; drop the message.
+  }
 }
 
 /**

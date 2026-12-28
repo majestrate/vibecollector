@@ -15,13 +15,19 @@ type gatedRows = utils.GatedRows
 type gatedRow = utils.GatedRow
 
 func (db *DB) stmtExec(ctx context.Context, stmt *sql.Stmt, args ...any) (sql.Result, error) {
-	release := db.gate.Share()
+	release, err := db.gate.ShareContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer release()
 	return stmt.ExecContext(ctx, args...)
 }
 
 func (db *DB) stmtQuery(ctx context.Context, stmt *sql.Stmt, args ...any) (*gatedRows, error) {
-	release := db.gate.Share()
+	release, err := db.gate.ShareContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := stmt.QueryContext(ctx, args...)
 	if err != nil {
 		release()
@@ -31,7 +37,10 @@ func (db *DB) stmtQuery(ctx context.Context, stmt *sql.Stmt, args ...any) (*gate
 }
 
 func (db *DB) stmtQueryRow(ctx context.Context, stmt *sql.Stmt, args ...any) *gatedRow {
-	release := db.gate.Share()
+	release, err := db.gate.ShareContext(ctx)
+	if err != nil {
+		return utils.NewErrorGatedRow(err)
+	}
 	return utils.NewGatedRow(stmt.QueryRowContext(ctx, args...), release)
 }
 
@@ -39,7 +48,10 @@ func (db *DB) stmtQueryRow(ctx context.Context, stmt *sql.Stmt, args ...any) *ga
 // release closes the connection and then the share. A second release does neither.
 // The caller rolls back or commits before release. Vacuum waits until release.
 func (db *DB) connContext(ctx context.Context) (*sql.Conn, func(), error) {
-	release := db.gate.Share()
+	release, err := db.gate.ShareContext(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
 	conn, err := db.pool.Conn(ctx)
 	if err != nil {
 		release()

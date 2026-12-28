@@ -10,8 +10,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io/fs"
 	"log/slog"
+	"math"
 	"math/big"
 	"net"
 	"net/http"
@@ -35,11 +37,6 @@ import (
 const csp = "default-src 'self'; img-src 'self' data:; connect-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'"
 
 const queryTimeout = 5 * time.Second
-
-// uiClientID is the public client. It sends no secret.
-// The web UI signs in as a client id stored in oauth_client and sends that secret
-// on the token request. Confidential clients are rows in oauth_client.
-const uiClientID = "vibecollector-ui"
 
 // basicChallenge is the WWW-Authenticate value on a failed Authorization attempt.
 // RFC 6749 requires that header, and HTTP Basic is the scheme this endpoint supports.
@@ -139,6 +136,9 @@ func NewServer(cfg config.HTTP, oauth config.OAuth2, q *store.Query, clients *st
 	}
 	publicPrefix := mountPath(base, prefix)
 	innerPrefix := relativePath(base, publicPrefix)
+	if innerPrefix == "/" {
+		innerPrefix = ""
+	}
 	cache, err := NewQueryCache(cfg.QueryCacheTTL, cfg.QueryCacheEntries)
 	if err != nil {
 		return nil, err
@@ -207,7 +207,7 @@ func (s *Server) uiHandler() http.Handler {
 			return
 		}
 		p := path.Clean("/" + r.URL.Path)
-		if p == "/openapi.json" || p == "/oauth" || strings.HasPrefix(p, "/oauth/") || p == s.prefix || strings.HasPrefix(p, s.prefix+"/") {
+		if p == "/openapi.json" || p == "/oauth" || strings.HasPrefix(p, "/oauth/") || (s.prefix != "" && (p == s.prefix || strings.HasPrefix(p, s.prefix+"/"))) {
 			http.NotFound(w, r)
 			return
 		}
@@ -230,16 +230,30 @@ func (s *Server) uiHandler() http.Handler {
 	})
 }
 
-// serveIndex writes index.html with asset URLs relative to the document.
-// The browser resolves assets/ against window.location, so a page at
-// {base}/flows loads {base}/assets. A head request writes no body.
+// serveIndex writes index.html with asset URLs rooted under s.base and a
+// vc-base meta tag so nested/trailing-slash routes resolve assets and OpenAPI
+// against the configured base path. A head request writes no body.
 func (s *Server) serveIndex(w http.ResponseWriter, r *http.Request) {
 	b, err := fs.ReadFile(s.ui, "index.html")
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
-	b = bytes.ReplaceAll(b, []byte(`="/assets/`), []byte(`="assets/`))
+	assetsPrefix := mountPath(s.base, "/assets/")
+	b = bytes.ReplaceAll(b, []byte(`="/assets/`), []byte(`="`+assetsPrefix))
+	baseAttr := s.base
+	if baseAttr == "/" {
+		baseAttr = ""
+	}
+	meta := []byte(`<meta name="vc-base" content="` + html.EscapeString(baseAttr) + `">`)
+	if idx := bytes.Index(b, []byte("<head>")); idx >= 0 {
+		at := idx + len("<head>")
+		out := make([]byte, 0, len(b)+len(meta))
+		out = append(out, b[:at]...)
+		out = append(out, meta...)
+		out = append(out, b[at:]...)
+		b = out
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodHead {
@@ -311,12 +325,30 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r2 := r.Clone(r.Context())
 		u := *r.URL
 		u.Path = strings.TrimPrefix(p, s.base)
-		u.RawPath = ""
+		if r.URL.RawPath != "" && strings.HasPrefix(r.URL.RawPath, s.base+"/") {
+			u.RawPath = strings.TrimPrefix(r.URL.RawPath, s.base)
+		} else {
+			u.RawPath = ""
+		}
 		r2.URL = &u
-		s.mux.ServeHTTP(w, r2)
+		s.mux.ServeHTTP(&baseRedirectWriter{ResponseWriter: w, base: s.base}, r2)
 		return
 	}
 	s.mux.ServeHTTP(w, r)
+}
+
+type baseRedirectWriter struct {
+	http.ResponseWriter
+	base string
+}
+
+func (w *baseRedirectWriter) WriteHeader(code int) {
+	if code >= 300 && code < 400 {
+		if loc := w.Header().Get("Location"); strings.HasPrefix(loc, "/") && loc != w.base && !strings.HasPrefix(loc, w.base+"/") {
+			w.Header().Set("Location", w.base+loc)
+		}
+	}
+	w.ResponseWriter.WriteHeader(code)
 }
 
 func (s *Server) handleOpenAPI(w http.ResponseWriter, r *http.Request) {
@@ -660,8 +692,6 @@ func writeClientAuthResult(w http.ResponseWriter, viaHeader bool, status int, co
 // clientSecretOK reports whether id and secret match a stored pair.
 // It writes the OAuth error and returns false when the pair is rejected or
 // the database fails. viaHeader adds the Basic challenge to that 401.
-// The caller skips this for the public client vibecollector-ui on the code
-// and refresh grants.
 func (s *Server) clientSecretOK(w http.ResponseWriter, r *http.Request, id, secret string, viaHeader bool) bool {
 	ok, err := s.clients.OAuthSecretOK(r.Context(), id, secret)
 	if err != nil {
@@ -706,7 +736,7 @@ func (s *Server) tokenCode(w http.ResponseWriter, r *http.Request) {
 		oauthErr(w, http.StatusBadRequest, "invalid_request")
 		return
 	}
-	if id != uiClientID && !s.clientSecretOK(w, r, id, secret, viaHeader) {
+	if !s.clientSecretOK(w, r, id, secret, viaHeader) {
 		return
 	}
 	s.mu.Lock()
@@ -742,7 +772,7 @@ func (s *Server) tokenRefresh(w http.ResponseWriter, r *http.Request) {
 		oauthErr(w, http.StatusBadRequest, "invalid_request")
 		return
 	}
-	if id != uiClientID && !s.clientSecretOK(w, r, id, secret, viaHeader) {
+	if !s.clientSecretOK(w, r, id, secret, viaHeader) {
 		return
 	}
 	res := s.redeemRefresh(raw, id)
@@ -774,13 +804,9 @@ func (s *Server) tokenClient(w http.ResponseWriter, r *http.Request) {
 	s.writeTokens(w, res.access, res.secs, "")
 }
 
-// knownOAuthClient reports whether id may use the authorization-code grant.
-// vibecollector-ui is the public client. Any other id must be registered.
+// knownOAuthClient reports whether id is registered in oauth_client.
 // A database error is returned to the caller.
 func (s *Server) knownOAuthClient(ctx context.Context, id string) (bool, error) {
-	if id == uiClientID {
-		return true, nil
-	}
 	return s.clients.OAuthClientExists(ctx, id)
 }
 
@@ -1200,7 +1226,7 @@ func parseBound(text string, min, max float64) (*float64, error) {
 		return nil, nil
 	}
 	v, err := strconv.ParseFloat(text, 64)
-	if err != nil || v < min || v > max {
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < min || v > max {
 		return nil, errBadRange
 	}
 	return &v, nil

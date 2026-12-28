@@ -3,6 +3,7 @@ package api
 import (
 	"fmt"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 )
@@ -199,7 +200,7 @@ func splitKey(s string) (key, inline string, kind int, err error) {
 			return "", "", 0, fmt.Errorf("openapi: key %q has no colon", q)
 		}
 		rest = strings.TrimSpace(rest[1:])
-		return q, "", classifyRest(rest), nil
+		return q, rest, classifyRest(rest), nil
 	}
 	if i := strings.Index(s, ": "); i >= 0 {
 		return strings.TrimSpace(s[:i]), strings.TrimSpace(s[i+2:]), classifyRest(strings.TrimSpace(s[i+2:])), nil
@@ -633,14 +634,20 @@ func relativePath(base, p string) string {
 	return p
 }
 
-func underBase(path, base string) bool {
+func underBase(p, base string) bool {
 	if base == "" || base == "/" {
 		return true
 	}
-	if path == "" {
-		path = "/"
+	if p == "" {
+		p = "/"
 	}
-	return path == base || strings.HasPrefix(path, base+"/")
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	clean := path.Clean(p)
+	return clean == base || strings.HasPrefix(clean, base+"/")
 }
 
 func rewriteFlowURLs(doc map[string]any, base string) {

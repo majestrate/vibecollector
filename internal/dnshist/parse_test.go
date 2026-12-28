@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"net/netip"
 	"testing"
+	"time"
 )
 
 func TestParseQueryAndResponse(t *testing.T) {
@@ -185,4 +186,44 @@ func splitName(name string) []string {
 		}
 	}
 	return append(out, name[start:])
+}
+
+func TestDNSParserAndFrameRegressionFixes(t *testing.T) {
+	// ParseType / ParseRCode overflow and OPT.
+	if _, ok := ParseType("65536"); ok {
+		t.Fatal("ParseType(65536) should fail")
+	}
+	if _, ok := ParseRCode("256"); ok {
+		t.Fatal("ParseRCode(256) should fail")
+	}
+	if typ, ok := ParseType("OPT"); !ok || typ != 41 {
+		t.Fatalf("ParseType(OPT) = %d, %v", typ, ok)
+	}
+
+	// Empty CNAME RDATA must fail instead of reading into subsequent bytes.
+	badCNAME := encodeRDataResponse(7, "a.example", 5, nil)
+	if _, err := Parse(badCNAME); err == nil {
+		t.Fatal("expected error for empty CNAME rdata")
+	}
+	// Trailing garbage in CNAME RDATA must fail.
+	trailingCNAME := encodeRDataResponse(7, "a.example", 5, []byte{0, 0xaa})
+	if _, err := Parse(trailingCNAME); err == nil {
+		t.Fatal("expected error for trailing CNAME rdata")
+	}
+
+	// IPv4 first fragment (MF=1, offset=0) must be dropped.
+	dec := NewDecoder()
+	q := encodeQuery(9, "frag.example", 1)
+	pkt := ipv4UDP(netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2"), 50000, 53, q)
+	pkt[6] = 0x20 // MF=1
+	if evs := dec.Decode(time.Now().UTC(), "eth0", etherIPv4, pkt); len(evs) != 0 {
+		t.Fatalf("expected IPv4 first fragment dropped, got %d events", len(evs))
+	}
+
+	// 802.1Q VLAN-tagged IPv4 UDP DNS frame must decode.
+	pkt[6] = 0x00
+	vlan := append([]byte{0x00, 0x0a, 0x08, 0x00}, pkt...)
+	if evs := dec.Decode(time.Now().UTC(), "eth0", etherVLAN, vlan); len(evs) != 1 || evs[0].Message == nil {
+		t.Fatalf("expected VLAN DNS frame to decode, got %+v", evs)
+	}
 }

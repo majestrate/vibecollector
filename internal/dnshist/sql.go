@@ -18,9 +18,10 @@ type stmts struct {
 	insertMessage        *sql.Stmt
 	insertQuestion       *sql.Stmt
 	insertRecord         *sql.Stmt
-	insertAddr           *sql.Stmt
-	deleteMessagesBefore *sql.Stmt
-	deleteFailuresBefore *sql.Stmt
+	insertAddr              *sql.Stmt
+	clearMessageLinksBefore *sql.Stmt
+	deleteMessagesBefore    *sql.Stmt
+	deleteFailuresBefore    *sql.Stmt
 	listSessions         *sql.Stmt
 	listMessages         *sql.Stmt
 	listMessagesSrc      *sql.Stmt
@@ -72,6 +73,7 @@ func prepareAll(pool *sql.DB) (*stmts, error) {
 	prep(&s.insertQuestion, "insert_question.sql")
 	prep(&s.insertRecord, "insert_record.sql")
 	prep(&s.insertAddr, "insert_addr.sql")
+	prep(&s.clearMessageLinksBefore, "clear_message_links_before.sql")
 	prep(&s.deleteMessagesBefore, "delete_messages_before.sql")
 	prep(&s.deleteFailuresBefore, "delete_failures_before.sql")
 	prep(&s.listSessions, "list_sessions.sql")
@@ -100,7 +102,7 @@ func (s *stmts) close() {
 	}
 	for _, stmt := range []*sql.Stmt{
 		s.beginSession, s.endSession, s.insertFailure, s.insertMessage, s.insertQuestion,
-		s.insertRecord, s.insertAddr, s.deleteMessagesBefore, s.deleteFailuresBefore,
+		s.insertRecord, s.insertAddr, s.clearMessageLinksBefore, s.deleteMessagesBefore, s.deleteFailuresBefore,
 		s.listSessions, s.listMessages, s.listMessagesSrc, s.listMessagesDst, s.getMessage, s.listQuestions, s.listRecords,
 		s.listNames, s.nameHistory, s.listClients, s.listClientsIface, s.listFailures, s.listAddrs,
 	} {

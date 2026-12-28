@@ -1,6 +1,4 @@
 #!/bin/sh
-
-# rpm/pre-install.sh
-
-[ "$1" -eq 1 ] && /usr/libexec/vibecollector/create-system-user.sh || :
+# rpm/preinstall.sh
+# User, tmpfiles, and initial config are set up in postinstall.sh after files are unpacked.
 exit 0

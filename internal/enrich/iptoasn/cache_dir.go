@@ -43,7 +43,8 @@ func cacheBase() (string, error) {
 		return dir, nil
 	}
 	home, err := os.UserHomeDir()
-	if err != nil || !filepath.IsAbs(strings.TrimSpace(home)) {
+	home = strings.TrimSpace(home)
+	if err != nil || !filepath.IsAbs(home) {
 		return "", fmt.Errorf("XDG_CACHE_HOME is unset and HOME is unavailable")
 	}
 	return filepath.Join(home, ".cache"), nil

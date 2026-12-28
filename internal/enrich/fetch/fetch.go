@@ -103,7 +103,11 @@ func (f *Fetcher) Fetch(ctx context.Context, dir string) ([]Result, error) {
 		return nil, fmt.Errorf("no files")
 	}
 	for _, file := range f.Files {
-		if strings.TrimSpace(file.Name) == "" || strings.TrimSpace(file.DatabaseURL) == "" || file.Check == nil {
+		name := strings.TrimSpace(file.Name)
+		if name == "" || name == "." || name == ".." || filepath.Base(name) != name || strings.ContainsAny(name, `/\`) {
+			return nil, fmt.Errorf("invalid file name %q", file.Name)
+		}
+		if strings.TrimSpace(file.DatabaseURL) == "" || file.Check == nil {
 			return nil, fmt.Errorf("incomplete file")
 		}
 	}
@@ -180,7 +184,10 @@ func expectedSum(ctx context.Context, client *http.Client, file File, release []
 	if fileErr == nil {
 		return fileSum, nil
 	}
-	return "", releaseErr
+	if releaseErr == nil || strings.Contains(releaseErr.Error(), "empty release url") {
+		return "", fileErr
+	}
+	return "", fmt.Errorf("%v; checksum fallback: %w", releaseErr, fileErr)
 }
 
 func digestFor(release []releaseAsset, name string) (string, error) {
@@ -232,11 +239,11 @@ func parseSum(body []byte) (string, error) {
 }
 
 func install(ctx context.Context, client *http.Client, file File, dest, want string) error {
-	partial := dest + ".partial"
-	f, err := os.OpenFile(partial, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	f, err := os.CreateTemp(filepath.Dir(dest), "."+filepath.Base(dest)+".partial-*")
 	if err != nil {
 		return err
 	}
+	partial := f.Name()
 	remove := true
 	defer func() {
 		if remove {

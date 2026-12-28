@@ -495,7 +495,7 @@ func durationMin(path string) time.Duration {
 	switch path {
 	case "db.raw_retention":
 		return time.Minute
-	case "db.rollup_retention":
+	case "db.rollup_retention", "dns.retention":
 		return time.Hour
 	default:
 		return 0
@@ -759,6 +759,9 @@ func splitHostOptionalPort(s string) (string, string, error) {
 }
 
 func unspecifiedHost(host string) bool {
+	if host == "" {
+		return true
+	}
 	ip, err := netip.ParseAddr(host)
 	return err == nil && ip.IsUnspecified()
 }

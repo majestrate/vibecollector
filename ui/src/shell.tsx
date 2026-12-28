@@ -4,10 +4,10 @@ import { clearAuthError, rememberReturn } from "./auth";
 import { getJSON } from "./geo/fetch";
 import {
   calendarRange,
+  canonicalZone,
   civilInstant,
   type Filters,
   formatInZone,
-  knownZone,
   relativeWindow,
   useFilters,
 } from "./filters";
@@ -111,12 +111,11 @@ export function Shell(): ReactElement {
   }
 
   function commitTZ(next: string): void {
-    const zone = next.trim();
-    if (!knownZone(zone)) {
+    const tz = canonicalZone(next);
+    if (!tz) {
       setTzError("unknown time zone");
       return;
     }
-    const tz = zone === "" ? "UTC" : zone;
     setTzError("");
     try {
       localStorage.setItem(TZ_KEY, tz);

@@ -1,3 +1,23 @@
+- semver: "0.1.2-1"
+  date: "2026-12-28T00:40:15Z"
+  packager: "Jeff Becker <jeff@llarp.net>"
+  deb:
+    urgency: medium
+    distributions:
+      - unstable
+  changes:
+    - note: "Remove the hardcoded secretless vibecollector-ui OAuth bypass so all authorization-code and refresh clients require a registered client secret."
+    - note: "Reject path traversal in OAuth redirect_uri base-path checks, and evict rotated refresh tokens once expired or when their family expires."
+    - note: "Reject NaN/Inf coordinate bounds, normalize BasePath == APIPrefix routing, preserve BasePath on redirects and RawPath on prefix stripping, root /assets/ under BasePath with a vc-base meta tag, support ?name= on GET /dns/names, and fix quoted-key inline YAML values."
+    - note: "Return built-in defaults from config.Default() without reading ./vibecollector.toml, enforce the minimum on explicit dns.retention = \"0s\", treat wildcard :port listen hosts as unspecified for issuer derivation, and validate manage CLI flags before opening the database."
+    - note: "Start the periodic idle template reaper, stop HTTP before WAL checkpointing, close the flow database on shutdown, and make UDP fatalc sends non-blocking."
+    - note: "Drain queued global-IP flows with a live context on shutdown, check the enrichment LRU cache before singleflight, synchronize GeoIP/IPtoASN DB Close with RWMutex, and strip IPv6 zones in scope classification."
+    - note: "Use os.CreateTemp in the resource fetcher, preserve checksum fallback errors, reject path-traversal asset names, and trim HOME before joining."
+    - note: "Fix NetFlow v9 retry template overwrites, in-message Data/Template/Withdrawal ordering, partial IPFIX retry prefix accounting, Set 2/3 zero padding, IPFIX IANA scope IEs, non-sampling v9 options clearing rates, scopeLen == 0 validation, sampling/timestamp overflows, parseSpecifiers bounds, truncated varlen malformed counting, Session striped locks, global hold eviction cleanup, and calendar DST spring-forward interval stepping."
+    - note: "Normalize DNS history timestamps to fixed-width UTC RFC3339Nano (migration 003), clear straddling query links transactionally in Sweep, fix takePair expiry and bound pending pairs, deduplicate loopback capture, avoid counting/copying non-DNS frames, fix endian-safe htons/ntohs, harden IP/UDP/TCP/DNS frame parsing, and canonicalize/escape suffix LIKE filters."
+    - note: "Filter peer ASNs in asns_flows*.sql, align geo_paths_flows*.sql with heavy.go, make GeoIP backfill idempotent on unchanged no_data rows, fix nativeSlots off-by-one and sub-hour timezone rollups, align talkers/reputation approximate flags, add SQLGate.ShareContext, and synchronize DB.Close."
+    - note: "Fix UI /callback retry loops, setAuthError storage errors, IANA timezone canonicalization and offset rejection, vc-base handling, flight-map epoch cleanup, concurrent 401 refresh dedup, QueryNotice retry reset, DNSView cursor/case-insensitive filter/?name= history, and memoize GlobeView/MapView."
+    - note: "Preserve SQLite file modes in tmpfiles.conf, drop unhandled ExecReload and raise TimeoutStopSec in systemd unit, add Debian script shebangs and stop service on remove, move RPM setup into postinstall, and fix create-system-user.sh flags."
 - semver: "0.1.1-1"
   date: "2026-12-27T21:21:47Z"
   packager: "Jeff Becker <jeff@llarp.net>"

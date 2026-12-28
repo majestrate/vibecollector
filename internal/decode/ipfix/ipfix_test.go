@@ -1119,3 +1119,60 @@ func readDatagrams(t *testing.T, name string) [][]byte {
 	}
 	return out
 }
+
+func TestIPFIXRegressionFixes(t *testing.T) {
+	// 1. 4-byte zero padding in Set 2 is padding, not a withdrawal for ID 0.
+	templates, _, _, counters := newState(t)
+	body := append(templateBody(256, [][2]uint16{{8, 4}, {12, 4}, {2, 4}}), 0, 0, 0, 0)
+	pkt := ipfixMsg(7, 0, setOf(2, body))
+	if _, _, _, err := parse(t, pkt, templates, nil, nil, counters, false, testAge, testSkew); err != nil {
+		t.Fatal(err)
+	}
+	if got := counters.Snapshot()[obs.WithdrawUnknown]; got != 0 {
+		t.Fatalf("4-byte Set 2 zero padding counted as withdraw_unknown: %d", got)
+	}
+
+	// 2. Data Set followed by Withdrawal in the same message decodes data first.
+	pkt2 := ipfixMsg(7, 1,
+		setOf(256, rec3(0x0a000001, 0x0a000002, 5)),
+		setOf(2, append(be16(256), be16(0)...)),
+	)
+	flows, _, missing, err := parse(t, pkt2, templates, nil, nil, counters, false, testAge, testSkew)
+	if err != nil || missing != nil || len(flows) != 1 || flows[0].Packets != 5 {
+		t.Fatalf("data before withdraw: err=%v missing=%v flows=%v", err, missing != nil, flows)
+	}
+	if _, ok := templates.Get(template.Key{Exporter: testSrc, Domain: 7, Version: 10, ID: 256}); ok {
+		t.Fatal("template 256 should have been withdrawn after data set")
+	}
+
+	// 3. sysUpAbs overflow is marked suspect.
+	export := time.Unix(1_700_000_000, 0).UTC()
+	gotTime, suspect := sysUpAbs(^uint64(0)>>1-10, 100, export, time.Hour)
+	if !suspect || !gotTime.Equal(export) {
+		t.Fatalf("sysUpAbs overflow not suspect: %v %v", gotTime, suspect)
+	}
+
+	// 4. parseSpecifiers rejects short buffer before allocating.
+	if _, _, ok := parseSpecifiers([]byte{0, 1, 0, 4}, 65535); ok {
+		t.Fatal("parseSpecifiers accepted short buffer")
+	}
+
+	// 5. Standard IPFIX IANA scope IEs are mapped.
+	for _, tc := range []struct {
+		ie   uint16
+		want string
+	}{
+		{10, "if:7"},
+		{141, "linecard:7"},
+		{143, "device"},
+		{144, "device"},
+		{145, "template:7"},
+		{149, "device"},
+		{302, "sampler:7"},
+	} {
+		got, ok := scopeName(tc.ie, 7)
+		if !ok || got != tc.want {
+			t.Fatalf("scopeName(%d, 7) = %q, %v; want %q", tc.ie, got, ok, tc.want)
+		}
+	}
+}

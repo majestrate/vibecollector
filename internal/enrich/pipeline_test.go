@@ -408,3 +408,27 @@ func TestRunReturnsNilOnCancel(t *testing.T) {
 		t.Fatal("Run did not return")
 	}
 }
+
+func TestCancelDrainsGlobalIPFlowsWithoutTimeout(t *testing.T) {
+	p, _ := testPipeline(t, three(func(_ context.Context, _ netip.Addr) Result {
+		return Result{Kind: flow.OutcomeValue, Geo: &Geo{Country: "US"}}
+	}), enrichCfg(time.Hour, time.Second))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	in := make(chan flow.Flow, 2)
+	in <- basicFlow("1.1.1.1", "8.8.8.8")
+	in <- basicFlow("9.9.9.9", "1.0.0.1")
+	close(in)
+	sink := &memSink{}
+	if err := p.Run(ctx, in, sink); err != nil {
+		t.Fatal(err)
+	}
+	if len(sink.flows) != 2 {
+		t.Fatalf("expected 2 drained flows, got %d", len(sink.flows))
+	}
+	for i, f := range sink.flows {
+		if f.SrcEnrich.Geo.Kind != flow.OutcomeValue || f.DstEnrich.Geo.Kind != flow.OutcomeValue {
+			t.Fatalf("flow %d drained with non-value geo: src=%+v dst=%+v", i, f.SrcEnrich.Geo, f.DstEnrich.Geo)
+		}
+	}
+}

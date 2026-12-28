@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"strconv"
 	"strings"
 )
 
@@ -101,7 +102,14 @@ func Parse(payload []byte) (Message, error) {
 }
 
 func parseQuestions(payload []byte, off, n int) ([]Question, int, error) {
-	out := make([]Question, 0, n)
+	capHint := n
+	if max := (len(payload) - off) / 5; max < capHint {
+		if max < 0 {
+			max = 0
+		}
+		capHint = max
+	}
+	out := make([]Question, 0, capHint)
 	for i := 0; i < n; i++ {
 		name, next, err := parseName(payload, off)
 		if err != nil {
@@ -121,7 +129,14 @@ func parseQuestions(payload []byte, off, n int) ([]Question, int, error) {
 }
 
 func parseRecords(payload []byte, off, n int, msg *Message) ([]Record, int, error) {
-	out := make([]Record, 0, n)
+	capHint := n
+	if max := (len(payload) - off) / 11; max < capHint {
+		if max < 0 {
+			max = 0
+		}
+		capHint = max
+	}
+	out := make([]Record, 0, capHint)
 	for i := 0; i < n; i++ {
 		name, next, err := parseName(payload, off)
 		if err != nil {
@@ -185,13 +200,16 @@ func parseName(payload []byte, off int) (string, int, error) {
 				return "", 0, fmt.Errorf("%w: short pointer", ErrBadDNS)
 			}
 			ptr := int(binary.BigEndian.Uint16(payload[off:off+2]) & 0x3fff)
+			if ptr < 12 || ptr >= len(payload) {
+				return "", 0, fmt.Errorf("%w: bad pointer", ErrBadDNS)
+			}
 			if !jumped {
 				next = off + 2
 			}
 			off = ptr
 			jumped = true
 			hops++
-			if hops > 10 {
+			if hops > 128 {
 				return "", 0, fmt.Errorf("%w: pointer loop", ErrBadDNS)
 			}
 			continue
@@ -235,18 +253,27 @@ func formatRData(payload []byte, start, end int, typ uint16) (string, netip.Addr
 		addr := netip.AddrFrom16([16]byte(raw))
 		return addr.String(), addr, nil
 	case 2, 5, 12:
-		name, _, err := parseName(payload, start)
+		if len(raw) == 0 {
+			return "", netip.Addr{}, fmt.Errorf("%w: empty name rdata", ErrBadDNS)
+		}
+		name, next, err := parseName(payload[:end], start)
 		if err != nil {
 			return "", netip.Addr{}, err
+		}
+		if next != end {
+			return "", netip.Addr{}, fmt.Errorf("%w: trailing name rdata", ErrBadDNS)
 		}
 		return name, netip.Addr{}, nil
 	case 15:
 		if len(raw) < 3 {
 			return "", netip.Addr{}, fmt.Errorf("%w: MX length", ErrBadDNS)
 		}
-		name, _, err := parseName(payload, start+2)
+		name, next, err := parseName(payload[:end], start+2)
 		if err != nil {
 			return "", netip.Addr{}, err
+		}
+		if next != end {
+			return "", netip.Addr{}, fmt.Errorf("%w: trailing MX rdata", ErrBadDNS)
 		}
 		return fmt.Sprintf("%d %s", binary.BigEndian.Uint16(raw[:2]), name), netip.Addr{}, nil
 	case 16:
@@ -344,6 +371,8 @@ func ParseType(text string) (uint16, bool) {
 		return 28, true
 	case "SRV":
 		return 33, true
+	case "OPT":
+		return 41, true
 	case "DS":
 		return 43, true
 	case "RRSIG":
@@ -359,14 +388,11 @@ func ParseType(text string) (uint16, bool) {
 	case "SVCB":
 		return 64, true
 	}
-	var n uint16
-	for _, c := range text {
-		if c < '0' || c > '9' {
-			return 0, false
-		}
-		n = n*10 + uint16(c-'0')
+	v, err := strconv.ParseUint(text, 10, 16)
+	if err != nil {
+		return 0, false
 	}
-	return n, true
+	return uint16(v), true
 }
 
 // RCodeName returns the mnemonic for a DNS rcode.
@@ -408,14 +434,11 @@ func ParseRCode(text string) (uint8, bool) {
 	case "REFUSED":
 		return 5, true
 	}
-	var n uint8
-	for _, c := range text {
-		if c < '0' || c > '9' {
-			return 0, false
-		}
-		n = n*10 + uint8(c-'0')
+	v, err := strconv.ParseUint(text, 10, 8)
+	if err != nil {
+		return 0, false
 	}
-	return n, true
+	return uint8(v), true
 }
 
 // CanonicalName lowercases name and adds a trailing dot.

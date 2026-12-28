@@ -109,7 +109,8 @@ export function useGET<T>(
  * A null result means there is nothing to say.
  */
 export function QueryNotice({ error, source }: { error?: unknown; source?: string }): ReactElement | null {
-  const [retry, setRetry] = useState<string | null>(null);
+  const [retryState, setRetryState] = useState<{ forError: unknown; message: string } | null>(null);
+  const retry = retryState && retryState.forError === error ? retryState.message : null;
   if (error instanceof LoginFailed) {
     return (
       <p className="warn">
@@ -118,7 +119,7 @@ export function QueryNotice({ error, source }: { error?: unknown; source?: strin
           type="button"
           onClick={() => {
             void (clientCreds() ? startLogin() : openCredentials()).catch((err: unknown) => {
-              setRetry(err instanceof Error ? err.message : "Sign-in failed.");
+              setRetryState({ forError: error, message: err instanceof Error ? err.message : "Sign-in failed." });
             });
           }}
         >

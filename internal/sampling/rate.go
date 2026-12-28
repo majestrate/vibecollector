@@ -149,7 +149,11 @@ func sampleN(in Input) (uint64, bool) {
 		return *in.RandomInterval, true
 	}
 	if in.Selected != nil && in.SelectedPackets != nil && *in.Selected > 0 {
-		return (*in.Selected + *in.SelectedPackets) / *in.Selected, true
+		q := *in.SelectedPackets / *in.Selected
+		if q == math.MaxUint64 {
+			return math.MaxUint64, true
+		}
+		return 1 + q, true
 	}
 	return 0, false
 }

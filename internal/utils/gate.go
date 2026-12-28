@@ -45,6 +45,41 @@ func (g *SQLGate) Share() func() {
 	}
 }
 
+// ShareContext waits until no exclusive lock is held, then records one shared
+// holder. If ctx ends before the share is acquired, ShareContext returns ctx.Err().
+func (g *SQLGate) ShareContext(ctx context.Context) (func(), error) {
+	if ctx == nil {
+		return g.Share(), nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	g.mu.Lock()
+	stop := context.AfterFunc(ctx, func() {
+		g.mu.Lock()
+		g.cond.Broadcast()
+		g.mu.Unlock()
+	})
+	defer stop()
+	for g.writer {
+		if err := ctx.Err(); err != nil {
+			g.mu.Unlock()
+			return nil, err
+		}
+		g.cond.Wait()
+	}
+	g.shared++
+	g.mu.Unlock()
+	return func() {
+		g.mu.Lock()
+		g.shared--
+		if g.shared == 0 {
+			g.cond.Broadcast()
+		}
+		g.mu.Unlock()
+	}, nil
+}
+
 // Lock waits until no share is held, then keeps new shares waiting until Unlock.
 // A canceled ctx returns before the caller is the exclusive holder.
 // The wait is woken when ctx ends. A non-nil error is ctx.Err().
@@ -112,6 +147,7 @@ func (r *GatedRows) Close() error {
 // GatedRow is one QueryRow. Scan returns the connection and then the share.
 type GatedRow struct {
 	row     *sql.Row
+	err     error
 	once    sync.Once
 	release func()
 }
@@ -122,9 +158,17 @@ func NewGatedRow(row *sql.Row, release func()) *GatedRow {
 	return &GatedRow{row: row, release: release}
 }
 
+// NewErrorGatedRow returns a GatedRow whose Scan immediately returns err.
+func NewErrorGatedRow(err error) *GatedRow {
+	return &GatedRow{err: err}
+}
+
 // Scan reads the row. It releases the share after the read, including on error.
 // A second call releases nothing further and scans again.
 func (r *GatedRow) Scan(dest ...any) error {
+	if r.err != nil {
+		return r.err
+	}
 	defer r.once.Do(r.release)
 	return r.row.Scan(dest...)
 }

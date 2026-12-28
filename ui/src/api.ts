@@ -169,6 +169,10 @@ async function send(
   const res = await fetch(url, { method: opts?.method ?? "GET", headers, redirect: "error" });
   if (res.status === 401) {
     await res.body?.cancel();
+    const latest = accessToken();
+    if (allowRefresh && latest && latest !== token) {
+      return send(route, opts, false);
+    }
     if (allowRefresh && refreshToken() && clientCreds()) {
       try {
         await refreshAccess();

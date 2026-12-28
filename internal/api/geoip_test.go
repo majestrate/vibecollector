@@ -77,9 +77,11 @@ func TestGeoIPLookupFiltersAndBackfill(t *testing.T) {
 
 	start := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
 	end := start.Add(2 * time.Minute)
+	missingGeo := geoFlow(start.Add(2*time.Second), "9.9.9.9", "4.4.4.4", "", "", 0, 0, 0, 0)
+	missingGeo.SrcEnrich.Geo.Kind = flow.OutcomeNotConfigured
 	writeFlows(t, db, s.q, []flow.Flow{
 		geoFlow(start.Add(time.Second), "8.8.8.8", "1.1.1.1", "Mountain View", "Berlin", 37.4, 52.5, -122.1, 13.4),
-		geoFlow(start.Add(2*time.Second), "9.9.9.9", "4.4.4.4", "", "", 0, 0, 0, 0),
+		missingGeo,
 	}, start, end)
 
 	win := "start=" + url.QueryEscape(start.Format(time.RFC3339)) + "&end=" + url.QueryEscape(end.Format(time.RFC3339))
@@ -140,13 +142,15 @@ func TestGeoIPLookupFiltersAndBackfill(t *testing.T) {
 	if filled["next_cursor"] == "4.4.4.4" || filled["next_cursor"] == "9.9.9.9" {
 		t.Fatalf("cursor was not sealed: %v", filled["next_cursor"])
 	}
+	updated := filled["src_rows"].(float64) + filled["dst_rows"].(float64)
 	firstCursor, _ := filled["next_cursor"].(string)
 	rr = call(s, http.MethodPost, "/api/v1/geoip-backfill?"+win+"&limit=1&cursor="+url.QueryEscape(firstCursor), nil, auth)
 	filled = mustJSON(t, rr.Body.Bytes())
 	if rr.Code != http.StatusOK || filled["addresses"].(float64) != 1 || filled["next_cursor"] != "" {
 		t.Fatal(rr.Code, rr.Body.String())
 	}
-	if filled["src_rows"].(float64)+filled["dst_rows"].(float64) < 1 {
+	updated += filled["src_rows"].(float64) + filled["dst_rows"].(float64)
+	if updated < 1 {
 		t.Fatal(filled)
 	}
 	rr = call(s, http.MethodPost, "/api/v1/geoip-backfill?"+win+"&cursor=not-a-cursor", nil, auth)

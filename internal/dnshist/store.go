@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log/slog"
 	"net/netip"
 	"sync"
 	"time"
@@ -121,9 +122,19 @@ func (db *DB) Close() error {
 	return db.pool.Close()
 }
 
+const (
+	// tsFormat is fixed-width UTC RFC3339Nano so SQLite text comparisons match chronological order.
+	tsFormat      = "2006-01-02T15:04:05.000000000Z"
+	maxPendingMap = 65536
+)
+
+func formatTS(t time.Time) string {
+	return t.UTC().Format(tsFormat)
+}
+
 // BeginSession inserts a capture_session row and returns its id.
 func (db *DB) BeginSession(ctx context.Context) (int64, error) {
-	res, err := db.stmtExec(ctx, db.stmts.beginSession, time.Now().UTC().Format(time.RFC3339Nano))
+	res, err := db.stmtExec(ctx, db.stmts.beginSession, formatTS(time.Now()))
 	if err != nil {
 		return 0, err
 	}
@@ -139,7 +150,7 @@ func (db *DB) BeginSession(ctx context.Context) (int64, error) {
 
 // EndSession writes the end time and counters for session id.
 func (db *DB) EndSession(ctx context.Context, id int64, captured, dropped, failures int64) error {
-	_, err := db.stmtExec(ctx, db.stmts.endSession, time.Now().UTC().Format(time.RFC3339Nano), captured, dropped, failures, id)
+	_, err := db.stmtExec(ctx, db.stmts.endSession, formatTS(time.Now()), captured, dropped, failures, id)
 	return err
 }
 
@@ -158,7 +169,7 @@ func (db *DB) Write(ctx context.Context, ev Event) error {
 		session = id
 	}
 	if ev.Message == nil {
-		_, err := db.stmtExec(ctx, db.stmts.insertFailure, session, ev.Time.UTC().Format(time.RFC3339Nano), ev.Iface, ev.Proto, addrText(ev.Src), ev.SrcPort, addrText(ev.Dst), ev.DstPort, ev.Failure, ev.Raw)
+		_, err := db.stmtExec(ctx, db.stmts.insertFailure, session, formatTS(ev.Time), ev.Iface, ev.Proto, addrText(ev.Src), ev.SrcPort, addrText(ev.Dst), ev.DstPort, ev.Failure, ev.Raw)
 		return err
 	}
 	return db.writeMessage(ctx, session, ev)
@@ -199,7 +210,7 @@ func (db *DB) writeMessage(ctx context.Context, session int64, ev Event) error {
 		qr = 1
 	}
 	res, err := tx.StmtContext(ctx, db.stmts.insertMessage).ExecContext(ctx,
-		session, ev.Time.UTC().Format(time.RFC3339Nano), ev.Iface, ev.IPVer, ev.Proto,
+		session, formatTS(ev.Time), ev.Iface, ev.IPVer, ev.Proto,
 		addrText(ev.Src), ev.SrcPort, addrText(ev.Dst), ev.DstPort,
 		msg.ID, qr, msg.Opcode, rcode, btoi(msg.AA), btoi(msg.TC), btoi(msg.RD), btoi(msg.RA), btoi(msg.AD), btoi(msg.CD),
 		len(msg.Questions), len(msg.Answers), len(msg.Authority), len(msg.Additional),
@@ -269,8 +280,21 @@ func (db *DB) remember(ev Event, dnsID uint16, id int64) {
 		key.server, key.servPort = addrText(ev.Src), ev.SrcPort
 	}
 	db.mu.Lock()
-	db.pending[key] = pendingQuery{id: id, at: ev.Time}
+	if len(db.pending) >= maxPendingMap {
+		db.prunePendingLocked(ev.Time)
+	}
+	if len(db.pending) < maxPendingMap {
+		db.pending[key] = pendingQuery{id: id, at: ev.Time}
+	}
 	db.mu.Unlock()
+}
+
+func (db *DB) prunePendingLocked(now time.Time) {
+	for k, p := range db.pending {
+		if now.Sub(p.at).Abs() > 5*time.Second {
+			delete(db.pending, k)
+		}
+	}
 }
 
 func (db *DB) takePair(ev Event, dnsID uint16) (int64, bool) {
@@ -289,7 +313,7 @@ func (db *DB) takePair(ev Event, dnsID uint16) (int64, bool) {
 		return 0, false
 	}
 	delete(db.pending, key)
-	if ev.Time.Sub(p.at) > 5*time.Second && p.at.Sub(ev.Time) > 5*time.Second {
+	if ev.Time.Sub(p.at).Abs() > 5*time.Second {
 		return 0, false
 	}
 	return p.id, true
@@ -298,12 +322,27 @@ func (db *DB) takePair(ev Event, dnsID uint16) (int64, bool) {
 // Sweep deletes messages older than the retention horizon. Questions, records,
 // and address rows cascade. Parse failures older than the same horizon are deleted.
 func (db *DB) Sweep(ctx context.Context, now time.Time) error {
-	cut := now.UTC().Add(-db.retention).Format(time.RFC3339Nano)
-	if _, err := db.stmtExec(ctx, db.stmts.deleteMessagesBefore, cut); err != nil {
+	db.mu.Lock()
+	db.prunePendingLocked(now)
+	db.mu.Unlock()
+	cut := formatTS(now.Add(-db.retention))
+	release := db.gate.Share()
+	defer release()
+	tx, err := db.pool.BeginTx(ctx, nil)
+	if err != nil {
 		return err
 	}
-	_, err := db.stmtExec(ctx, db.stmts.deleteFailuresBefore, cut)
-	return err
+	defer tx.Rollback()
+	if _, err := tx.StmtContext(ctx, db.stmts.clearMessageLinksBefore).ExecContext(ctx, cut, cut); err != nil {
+		return err
+	}
+	if _, err := tx.StmtContext(ctx, db.stmts.deleteMessagesBefore).ExecContext(ctx, cut); err != nil {
+		return err
+	}
+	if _, err := tx.StmtContext(ctx, db.stmts.deleteFailuresBefore).ExecContext(ctx, cut); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // RunSweeper deletes expired DNS rows until ctx is canceled.
@@ -315,7 +354,9 @@ func (db *DB) RunSweeper(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-t.C:
-			_ = db.Sweep(ctx, now)
+			if err := db.Sweep(ctx, now); err != nil && ctx.Err() == nil {
+				slog.Error("dnshist sweep", "err", err)
+			}
 		}
 	}
 }

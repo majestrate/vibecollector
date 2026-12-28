@@ -66,6 +66,7 @@ SELECT asn, MAX(name), direction, from_export, SUM(packets), SUM(octets), SUM(fl
     OR (dst_lat IS NOT NULL AND dst_lon IS NOT NULL AND (? = 0 OR dst_lat >= ?) AND (? = 0 OR dst_lat <= ?) AND (? = 0 OR dst_lon >= ?) AND (? = 0 OR dst_lon <= ?)))
   AND (? < 0 OR sampled = ?)
     AND ((dst_asn_outcome = 'value' AND dst_asn IS NOT NULL) OR (dst_asn_outcome != 'value' AND bgp_dst_as IS NOT NULL))
-) GROUP BY asn, direction, from_export
+) WHERE (? < 0 OR asn = ?)
+GROUP BY asn, direction, from_export
 ORDER BY SUM(octets) DESC, asn, direction, from_export
 LIMIT ?

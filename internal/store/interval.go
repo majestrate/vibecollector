@@ -237,7 +237,7 @@ func nativeSlots(from, to time.Time, step time.Duration) uint64 {
 	if first >= endMS {
 		return 0
 	}
-	return uint64((endMS - first) / stepMS)
+	return uint64((endMS-first-1)/stepMS) + 1
 }
 
 // speedBuckets replaces each bucket sum with octets per second and packets

@@ -1789,7 +1789,7 @@ paths:
         daemon-minted verifier and `state`. The daemon stores them in HttpOnly
         cookies `vc_pkce` and `vc_state` (path `/oauth/token`) and redirects to
         `redirect_uri` with `code` and `state`.
-        `client_id` is `vibecollector-ui` or a registered client id.
+        `client_id` is a registered client id.
         The code is redeemed at `POST /oauth/token`.
         This route does not accept an access token. `security` is empty so a client
         can start the grant before it has one.
@@ -1888,14 +1888,13 @@ paths:
         A failed attempt that used the `Authorization` header is 401 `invalid_client`
         and includes `WWW-Authenticate: Basic`.
 
-        `authorization_code` requires `code`, `redirect_uri`, and `client_id`.
+        `authorization_code` requires `code`, `redirect_uri`, `client_id`, and
+        `client_secret` (in Basic or in the form body).
         When the client sent `code_challenge`, it also sends `code_verifier`.
-        The web UI also sends `client_secret` for its registered client.
         When the daemon minted PKCE, the client sends the `vc_pkce` and `vc_state`
         cookies and the form field `state`, and omits `code_verifier`.
-        The public client `vibecollector-ui` sends no secret.
-        `refresh_token` requires `refresh_token` and `client_id`. A registered
-        client also sends `client_secret`. It returns a new access token and a
+        `refresh_token` requires `refresh_token`, `client_id`, and `client_secret`.
+        It returns a new access token and a
         new refresh token. The previous refresh token is spent.
         Presenting a spent refresh token revokes that session.
         `client_credentials` requires `client_id` and `client_secret` for a pair

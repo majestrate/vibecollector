@@ -1,4 +1,4 @@
-import { type ComponentProps, type JSX, useEffect, useState } from "react";
+import { type ComponentProps, type JSX, memo, useEffect, useRef, useState } from "react";
 import { ComposableMap, Geographies, Geography, Line, ZoomableGroup } from "react-simple-maps";
 import world from "world-atlas/countries-50m.json";
 import type { Filters } from "../filters";
@@ -30,6 +30,8 @@ export function MapView(props: MapViewProps): JSX.Element {
   const [data, setData] = useState<GeoResponse | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [loading, setLoading] = useState(true);
+  const filtersRef = useRef(props.filters);
+  filtersRef.current = props.filters;
   if (seen !== key) {
     setSeen(key);
     setData(null);
@@ -38,7 +40,7 @@ export function MapView(props: MapViewProps): JSX.Element {
   }
   useEffect(() => {
     let cancel = false;
-    fetchGeo(props.filters)
+    fetchGeo(filtersRef.current)
       .then((body) => {
         if (cancel) return;
         setData(body);
@@ -54,7 +56,7 @@ export function MapView(props: MapViewProps): JSX.Element {
     return () => {
       cancel = true;
     };
-  }, [key, props.filters]);
+  }, [key]);
 
   return (
     <section>
@@ -67,7 +69,7 @@ export function MapView(props: MapViewProps): JSX.Element {
   );
 }
 
-function Choropleth({ data }: { data: GeoResponse }): JSX.Element {
+const Choropleth = memo(function Choropleth({ data }: { data: GeoResponse }): JSX.Element {
   const countries = data.countries ?? [];
   const max = largestDecimal(countries.map((country) => country.octets));
   const byId = new Map(countries.map((country) => [country.iso_num, country]));
@@ -148,7 +150,7 @@ function Choropleth({ data }: { data: GeoResponse }): JSX.Element {
       ) : null}
     </>
   );
-}
+});
 
 function locate(place: GeoPlace): [number, number] | null {
   if (place.kind === "country") {

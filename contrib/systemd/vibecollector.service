@@ -12,10 +12,9 @@ CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
 ExecStartPre=-/usr/bin/vibecollector-ext-resource-fetch
 ExecStart=/usr/bin/vibecollector
 WorkingDirectory=/var/lib/vibecollector
-ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 TimeoutStartSec=300
-TimeoutStopSec=5
+TimeoutStopSec=30
 
 [Install]
 WantedBy=default.target

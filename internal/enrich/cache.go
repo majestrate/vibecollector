@@ -58,6 +58,9 @@ func (c *Cache) Get(ctx context.Context, provider ProviderName, ip netip.Addr, t
 		ctx = context.Background()
 	}
 	key := cacheKey(provider, ip)
+	if ent, ok := c.entries.Get(key); ok && time.Now().Before(ent.expiresAt) {
+		return ent.result
+	}
 	// DoChan does not attach ctx to the shared call. Leaving this select does not cancel it.
 	ch := c.flight.DoChan(key, func() (any, error) {
 		return c.load(provider, ip, ttl, lookupTimeout, lookup), nil

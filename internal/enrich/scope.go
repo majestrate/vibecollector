@@ -80,7 +80,7 @@ func Classify(addr netip.Addr) flow.Scope {
 	if !addr.IsValid() {
 		return ScopeUnspecified
 	}
-	addr = addr.Unmap()
+	addr = addr.WithZone("").Unmap()
 	if addr.Is4() {
 		return classify4(addr)
 	}

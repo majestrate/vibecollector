@@ -390,3 +390,17 @@ func eqCount(n *big.Int, want uint64) bool {
 	}
 	return n.IsUint64() && n.Uint64() == want
 }
+
+func TestNativeSlotsHalfHourTZAndSubMinute(t *testing.T) {
+	// Asia/Kolkata local day [18:30Z, next 18:30Z) has 24 UTC-hour grid starts.
+	from := time.Date(2026, 6, 1, 18, 30, 0, 0, time.UTC)
+	to := from.Add(24 * time.Hour)
+	if got := nativeSlots(from, to, time.Hour); got != 24 {
+		t.Fatalf("IST 1h slots = %d, want 24", got)
+	}
+	// Sub-minute range [12:00:00Z, 12:00:30Z) still contains the 12:00:00Z grid start.
+	s := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	if got := nativeSlots(s, s.Add(30*time.Second), time.Minute); got != 1 {
+		t.Fatalf("sub-minute slots = %d, want 1", got)
+	}
+}

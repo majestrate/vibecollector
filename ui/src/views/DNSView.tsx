@@ -214,13 +214,12 @@ export function DNSView(): ReactElement {
   const [draft, setDraft] = useState<Draft>(EMPTY_DRAFT);
   const [applied, setApplied] = useState<Draft>(EMPTY_DRAFT);
   const rangeKey = `${filters.start}|${filters.end}|${filters.tz}`;
-  const [cursor, setCursor] = useState("");
+  const cursorScope = `${rangeKey}|${tab}`;
+  const [cursorState, setCursorState] = useState<{ scope: string; value: string }>({ scope: cursorScope, value: "" });
+  const cursor = cursorState.scope === cursorScope ? cursorState.value : "";
+  const setCursor = (value: string): void => setCursorState({ scope: cursorScope, value });
   const [selectedID, setSelectedID] = useState("");
   const [selectedName, setSelectedName] = useState("");
-
-  useEffect(() => {
-    setCursor("");
-  }, [rangeKey, tab]);
 
   function apply(event: FormEvent): void {
     event.preventDefault();
@@ -487,7 +486,8 @@ function NamesTab({
     { qtype: applied.qtype || undefined, iface: applied.iface || undefined, limit: "100" },
     { rangeOnly: true },
   );
-  const rows = (query.data?.names ?? []).filter((row) => !applied.name || row.name.includes(applied.name));
+  const needle = applied.name.toLowerCase();
+  const rows = (query.data?.names ?? []).filter((row) => !needle || row.name.includes(needle));
   return (
     <>
       <QueryBody loading={query.loading} error={query.error}>
@@ -528,8 +528,8 @@ function NamesTab({
 
 function NameHistory({ name, tz }: { name: string; tz: string }): ReactElement {
   const query = useGET<{ name: string; events: NameEvent[] }>(
-    `/dns/names/${encodeURIComponent(name)}`,
-    { limit: "100" },
+    "/dns/names",
+    { name, limit: "100" },
     { rangeOnly: true },
   );
   const rows = query.data?.events ?? [];

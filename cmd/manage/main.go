@@ -57,13 +57,21 @@ func execute(exe string, args []string, stdout, stderr io.Writer) int {
 			fmt.Fprint(stderr, usage)
 			return 2
 		}
+		if id != "" && genId {
+			fmt.Fprintf(stderr, "%s: cannot use -gen-id when providing -id\n", exe)
+			return 2
+		}
+		if secret != "" && genSecret {
+			fmt.Fprintf(stderr, "%s: cannot use -gen-secret when providing -secret\n", exe)
+			return 2
+		}
 	case "remove":
-		if id == "" || secret != "" {
+		if id == "" || secret != "" || genId || genSecret {
 			fmt.Fprint(stderr, usage)
 			return 2
 		}
 	case "list":
-		if id != "" || secret != "" {
+		if id != "" || secret != "" || genId || genSecret {
 			fmt.Fprint(stderr, usage)
 			return 2
 		}
@@ -85,10 +93,6 @@ func execute(exe string, args []string, stdout, stderr io.Writer) int {
 	ctx := context.Background()
 	switch cmd {
 	case "add":
-		if secret != "" && genSecret {
-			fmt.Fprintf(stdout, "%s: cannot use -gen-secret when providing -secret\n", exe)
-			return 2
-		}
 		encoding := base64.StdEncoding
 		if genSecret {
 			buf := make([]byte, 32)

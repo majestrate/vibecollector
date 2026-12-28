@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/majestrate/vibecollector/internal/version"
@@ -119,5 +120,35 @@ func TestFetch(t *testing.T) {
 	}
 	if badUA != "" {
 		t.Fatalf("user-agent %q", badUA)
+	}
+}
+
+func TestFetchRejectsPathTraversalAndPreservesChecksumError(t *testing.T) {
+	dir := t.TempDir()
+	noop := func(string) error { return nil }
+	for _, badName := range []string{"../evil.mmdb", "sub/a.mmdb", "..", "."} {
+		f := &Fetcher{
+			Files: []File{{Name: badName, DatabaseURL: "http://127.0.0.1/x", Check: noop}},
+		}
+		if _, err := f.Fetch(context.Background(), dir); err == nil {
+			t.Fatalf("expected path traversal rejection for %q", badName)
+		}
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "missing", http.StatusNotFound)
+	}))
+	defer srv.Close()
+	f := &Fetcher{
+		Client: srv.Client(),
+		Files: []File{{
+			Name:        "a.mmdb",
+			DatabaseURL: srv.URL + "/a.mmdb",
+			ChecksumURL: srv.URL + "/a.mmdb.sha256",
+			Check:       func(p string) error { _, err := os.Stat(p); return err },
+		}},
+	}
+	_, err := f.Fetch(context.Background(), dir)
+	if err == nil || strings.Contains(err.Error(), "empty release url") {
+		t.Fatalf("expected checksum error, got %v", err)
 	}
 }

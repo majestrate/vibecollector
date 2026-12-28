@@ -141,7 +141,7 @@ func TestAuthOnLoopback(t *testing.T) {
 }
 
 func TestRefreshRotation(t *testing.T) {
-	s, _ := newAPI(t, "/api/v1", "")
+	s, _ := newAPI(t, "/api/v1", "s3cret")
 	access, refresh := pkcePair(t, s)
 	if strings.Contains(access, ".") || strings.Contains(refresh, ".") {
 		t.Fatalf("token is not opaque: %s %s", access, refresh)
@@ -193,7 +193,7 @@ func TestRefreshRotation(t *testing.T) {
 }
 
 func TestRefreshExpiredDoesNotRevokeAccess(t *testing.T) {
-	s, _ := newAPI(t, "/api/v1", "")
+	s, _ := newAPI(t, "/api/v1", "s3cret")
 	access, refresh := pkcePair(t, s)
 	s.mu.Lock()
 	for k, rec := range s.refresh {
@@ -1046,8 +1046,11 @@ func TestPublicBaseMount(t *testing.T) {
 		t.Fatal(rr.Code, rr.Body.String())
 	}
 	page := call(s, http.MethodGet, "/app/flows", nil, nil)
-	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), `src="assets/app.js"`) {
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), `src="/app/assets/app.js"`) {
 		t.Fatal(page.Code, page.Body.String())
+	}
+	if _, err := db.PutOAuthClient(context.Background(), "vibecollector-ui", "s3cret"); err != nil {
+		t.Fatal(err)
 	}
 	js := call(s, http.MethodGet, "/app/assets/app.js", nil, nil)
 	if js.Code != http.StatusOK || !strings.Contains(js.Body.String(), "console.log") {
@@ -1221,6 +1224,7 @@ func TestAuthorizeMintsPKCE(t *testing.T) {
 	form.Set("code", code)
 	form.Set("redirect_uri", "http://127.0.0.1:8080/cb")
 	form.Set("client_id", "vibecollector-ui")
+	form.Set("client_secret", "s3cret")
 	form.Set("state", state)
 	form.Set("scope", "read")
 	hdr := map[string]string{
@@ -1306,6 +1310,7 @@ func pkceToken(t *testing.T, s *Server) string {
 	form.Set("code", loc.Query().Get("code"))
 	form.Set("redirect_uri", "http://127.0.0.1:8080/cb")
 	form.Set("client_id", "vibecollector-ui")
+	form.Set("client_secret", "s3cret")
 	form.Set("code_verifier", verifier)
 	rr = call(s, http.MethodPost, "/oauth/token", strings.NewReader(form.Encode()), map[string]string{
 		"Content-Type": "application/x-www-form-urlencoded",
@@ -1368,6 +1373,7 @@ func pkcePair(t *testing.T, s *Server) (string, string) {
 	form.Set("code", loc.Query().Get("code"))
 	form.Set("redirect_uri", "http://127.0.0.1:8080/cb")
 	form.Set("client_id", "vibecollector-ui")
+	form.Set("client_secret", "s3cret")
 	form.Set("code_verifier", verifier)
 	rr = call(s, http.MethodPost, "/oauth/token", strings.NewReader(form.Encode()), map[string]string{
 		"Content-Type": "application/x-www-form-urlencoded",
@@ -1387,6 +1393,7 @@ func refreshCall(t *testing.T, s *Server, refresh string) *httptest.ResponseReco
 	form.Set("grant_type", "refresh_token")
 	form.Set("refresh_token", refresh)
 	form.Set("client_id", "vibecollector-ui")
+	form.Set("client_secret", "s3cret")
 	form.Set("scope", "read")
 	return call(s, http.MethodPost, "/oauth/token", strings.NewReader(form.Encode()), map[string]string{
 		"Content-Type": "application/x-www-form-urlencoded",
@@ -1671,4 +1678,138 @@ func endpoint(ip, country, rep string) flow.Endpoint {
 		reputation = flow.Outcome{Kind: flow.OutcomeValue, Category: rep}
 	}
 	return flow.Endpoint{Scope: "global", Geo: geo, ASN: flow.Outcome{Kind: flow.OutcomeNoData}, Rep: reputation}
+}
+
+func TestPublicClientBypassRejected(t *testing.T) {
+	s, db := newAPI(t, "/api/v1", "")
+	challenge := pkceChallenge(t)
+	rr := authRedirect(t, s, "http://127.0.0.1:8080/cb", "127.0.0.1:8080", challenge, nil)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("unregistered vibecollector-ui authorize got %d: %s", rr.Code, rr.Body.String())
+	}
+	if _, err := db.PutOAuthClient(context.Background(), "vibecollector-ui", "s3cret"); err != nil {
+		t.Fatal(err)
+	}
+	rr = authRedirect(t, s, "http://127.0.0.1:8080/cb", "127.0.0.1:8080", challenge, nil)
+	if rr.Code != http.StatusFound {
+		t.Fatalf("registered authorize got %d: %s", rr.Code, rr.Body.String())
+	}
+	loc, _ := url.Parse(rr.Header().Get("Location"))
+	form := url.Values{}
+	form.Set("grant_type", "authorization_code")
+	form.Set("code", loc.Query().Get("code"))
+	form.Set("redirect_uri", "http://127.0.0.1:8080/cb")
+	form.Set("client_id", "vibecollector-ui")
+	form.Set("code_verifier", "verifier")
+	tokRR := call(s, http.MethodPost, "/oauth/token", strings.NewReader(form.Encode()), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+	})
+	if tokRR.Code != http.StatusUnauthorized {
+		t.Fatalf("missing secret on authorization_code got %d: %s", tokRR.Code, tokRR.Body.String())
+	}
+}
+
+func TestRefreshSweepEvictsDeadFamilies(t *testing.T) {
+	s, _ := newAPI(t, "/api/v1", "s3cret")
+	_, r1 := pkcePair(t, s)
+	_, r2 := refreshPair(t, s, r1)
+	_, _ = refreshPair(t, s, r2)
+	s.mu.Lock()
+	if len(s.refresh) != 3 {
+		s.mu.Unlock()
+		t.Fatalf("expected 3 refresh entries, got %d", len(s.refresh))
+	}
+	s.sweepLocked(time.Now().Add(s.refreshTTL() + time.Minute))
+	remaining := len(s.refresh)
+	s.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected all expired/dead-family refresh entries swept, got %d", remaining)
+	}
+}
+
+func TestAuthorizeBasePathTraversalRejected(t *testing.T) {
+	db := openDB(t)
+	defer db.Close()
+	if _, err := db.PutOAuthClient(context.Background(), "vibecollector-ui", "s3cret"); err != nil {
+		t.Fatal(err)
+	}
+	q, err := store.NewQuery(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewServer(config.HTTP{
+		Listen:            "127.0.0.1:0",
+		APIPrefix:         "/api/v1",
+		BasePath:          "/app",
+		QueryCacheTTL:     15 * time.Second,
+		QueryCacheEntries: 32,
+	}, config.OAuth2{Issuer: "https://collector.example", TokenTTL: time.Hour}, q, db, obs.NewCounters(), nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	challenge := pkceChallenge(t)
+	for _, bad := range []string{
+		"https://collector.example/app/../other/cb",
+		"https://collector.example/app/%2e%2e/other/cb",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/app/oauth/authorize?response_type=code&client_id=vibecollector-ui&redirect_uri="+url.QueryEscape(bad)+"&code_challenge="+challenge+"&code_challenge_method=S256&scope=read", nil)
+		req.Host = "collector.example"
+		req.Header.Set("X-Forwarded-Proto", "https")
+		rr := httptest.NewRecorder()
+		s.ServeHTTP(rr, req)
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("traversal %q got %d: %s", bad, rr.Code, rr.Body.String())
+		}
+	}
+}
+
+func TestParseBoundRejectsNaNAndInf(t *testing.T) {
+	for _, bad := range []string{"NaN", "nan", "Inf", "-Inf", "+Inf"} {
+		if _, err := parseBound(bad, -90, 90); err == nil {
+			t.Fatalf("parseBound(%q) unexpectedly succeeded", bad)
+		}
+	}
+}
+
+func TestBasePathEqualsAPIPrefix(t *testing.T) {
+	db := openDB(t)
+	defer db.Close()
+	if _, err := db.PutOAuthClient(context.Background(), "vibecollector-ui", "s3cret"); err != nil {
+		t.Fatal(err)
+	}
+	q, err := store.NewQuery(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewServer(config.HTTP{
+		Listen:            "127.0.0.1:0",
+		APIPrefix:         "/api",
+		BasePath:          "/api",
+		QueryCacheTTL:     15 * time.Second,
+		QueryCacheEntries: 32,
+	}, config.OAuth2{Issuer: "https://collector.example", TokenTTL: time.Hour}, q, db, obs.NewCounters(), nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rr := call(s, http.MethodGet, "/api/health", nil, nil); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on /api/health, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if rr := call(s, http.MethodGet, "/api//health", nil, nil); (rr.Code != http.StatusMovedPermanently && rr.Code != http.StatusTemporaryRedirect) || rr.Header().Get("Location") != "/api/health" {
+		t.Fatalf("expected base-preserving redirect to /api/health, got %d %q", rr.Code, rr.Header().Get("Location"))
+	}
+}
+
+func TestYAMLQuotedKeyInlineValue(t *testing.T) {
+	v, err := parseYAML("\"200\": ok\n'quoted': {a: b}\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := v.(map[string]any)
+	if m["200"] != "ok" {
+		t.Fatalf("expected \"200\" == \"ok\", got %#v", m["200"])
+	}
+	inner, ok := m["quoted"].(map[string]any)
+	if !ok || inner["a"] != "b" {
+		t.Fatalf("expected quoted map {a: b}, got %#v", m["quoted"])
+	}
 }

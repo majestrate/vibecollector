@@ -184,12 +184,22 @@ func (p *parser) decode() ([]flow.Flow, flow.ExporterDelta, *template.Pending, e
 		body := payload[off+4 : end]
 		switch {
 		case id == 0:
-			p.tmplN += p.templateSet(body)
+			if !p.retry {
+				p.tmplN += p.templateSet(body)
+			}
 		case id == 1:
-			p.optTmplN += p.optionsTemplateSet(body)
+			if !p.retry {
+				p.optTmplN += p.optionsTemplateSet(body)
+			}
 		case id < 256:
 			p.countOnce(obs.ReservedSet, 1)
 		default:
+			if len(dataSets) == 0 && p.templates != nil {
+				if _, ok := p.templates.Get(template.Key{Exporter: p.exporter, Domain: p.domain, Version: 9, ID: id}); ok {
+					p.dataSet(setRef{id: id, off: off, body: body})
+					break
+				}
+			}
 			dataSets = append(dataSets, setRef{id: id, off: off, body: body})
 		}
 		off = end
@@ -258,7 +268,7 @@ func (p *parser) optionsTemplateSet(body []byte) int {
 			p.markBad()
 			return n
 		}
-		badLen := scopeLen%4 != 0 || optLen%4 != 0 || scopeLen+optLen == 0
+		badLen := scopeLen == 0 || scopeLen%4 != 0 || optLen%4 != 0 || scopeLen+optLen == 0
 		raw := body[6:recLen]
 		body = body[recLen:]
 		n++
@@ -423,6 +433,9 @@ func (p *parser) optionsData(tpl template.Template, rec []byte) {
 		case ieSamplerID:
 			sampler = ptrU64(x)
 		}
+	}
+	if interval == nil && random == nil && algo35 == nil && algo49 == nil {
+		return
 	}
 	var algo *uint8
 	switch {
@@ -764,10 +777,10 @@ func (p *parser) applyCachedRate(v values, in *sampling.Input) {
 	facts := p.samples.Facts(p.exporter, p.domain)
 	for _, scope := range flowScopes(v, facts) {
 		s, ok := facts[scope]
-		if !ok || s.N == 0 {
+		if !ok || (s.N == 0 && s.Algorithm == 0) {
 			continue
 		}
-		if needN {
+		if needN && s.N > 0 {
 			in.Interval = ptrU64(uint64(s.N))
 			needN = false
 		}

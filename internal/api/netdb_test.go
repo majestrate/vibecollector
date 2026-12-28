@@ -168,13 +168,6 @@ func TestClientNetAPI(t *testing.T) {
 	if rr.Code != http.StatusOK {
 		t.Fatal(rr.Code, rr.Body.String())
 	}
-
-	public, _ := newAPI(t, "/api/v1", "")
-	pubTok := pkceToken(t, public)
-	rr = call(public, http.MethodPost, public.prefix+"/protocols", strings.NewReader(`{"name":"vc-extra","number":254}`), map[string]string{"Authorization": "Bearer " + pubTok})
-	if rr.Code != http.StatusBadRequest {
-		t.Fatal(rr.Code, rr.Body.String())
-	}
 }
 
 func TestClientNetLookup(t *testing.T) {

@@ -104,7 +104,7 @@ type Session struct {
 	skew      time.Duration
 
 	mu    sync.Mutex
-	locks map[netip.Addr]*sync.Mutex
+	locks [256]sync.Mutex
 	evict map[netip.Addr]struct{}
 }
 
@@ -125,7 +125,6 @@ func NewSession(templates *template.Cache, hold *template.Hold, samples *samplin
 		counters:  counters,
 		maxAge:    maxAge,
 		skew:      skew,
-		locks:     make(map[netip.Addr]*sync.Mutex),
 		evict:     make(map[netip.Addr]struct{}),
 	}, nil
 }
@@ -196,6 +195,9 @@ func (s *Session) Accept(d ingest.Datagram) (flows []flow.Flow, delta flow.Expor
 		bindIPFIXHold(ip, id)
 		if dropped > 0 {
 			_ = s.counters.Add(obs.DroppedTemplate, uint64(dropped))
+			for _, evID := range s.hold.TakeEvicted() {
+				dropIPFIXHold(evID)
+			}
 			retainIPFIXHolds(ip, holdIDs(s.hold.List(ip)))
 		}
 	}
@@ -255,15 +257,13 @@ func (s *Session) ExpireIdle(now time.Time, idle time.Duration) ([]netip.Addr, e
 }
 
 func (s *Session) mutexFor(ip netip.Addr) *sync.Mutex {
-	ip = ip.Unmap()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	m := s.locks[ip]
-	if m == nil {
-		m = &sync.Mutex{}
-		s.locks[ip] = m
+	b := ip.Unmap().As16()
+	var h uint32 = 2166136261
+	for _, c := range b {
+		h ^= uint32(c)
+		h *= 16777619
 	}
-	return m
+	return &s.locks[h&255]
 }
 
 func (s *Session) applyEvictions(ip netip.Addr, at time.Time) (self bool) {

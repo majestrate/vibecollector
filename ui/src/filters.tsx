@@ -89,18 +89,30 @@ export function formatInZone(utc: string, tz: string): string {
   return `${pad(w.y, 4)}-${pad(w.m)}-${pad(w.d)} ${pad(w.h)}:${pad(w.mi)}:${pad(w.s)}`;
 }
 
+const OFFSET_TZ = /^[+-]\d{2}(?::?\d{2})?$/;
+
 /**
- * knownZone reports whether tz is an IANA name Intl can resolve.
+ * canonicalZone returns the canonical IANA timezone name for tz, or null when
+ * tz is not an IANA timezone accepted by the server (rejecting raw UTC offsets).
+ * An empty string resolves to "UTC".
+ */
+export function canonicalZone(tz: string): string | null {
+  const trimmed = tz.trim();
+  if (trimmed === "") return "UTC";
+  if (OFFSET_TZ.test(trimmed)) return null;
+  try {
+    return formatter(trimmed).resolvedOptions().timeZone;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * knownZone reports whether tz is an IANA name Intl and the server can resolve.
  * An empty string is UTC and returns true. The function does not throw.
  */
 export function knownZone(tz: string): boolean {
-  if (tz === "") return true;
-  try {
-    formatter(tz);
-    return true;
-  } catch {
-    return false;
-  }
+  return canonicalZone(tz) !== null;
 }
 
 /** FilterContext holds the one filter set every view reads. */
@@ -164,10 +176,11 @@ function loadInitial(): Filters {
   const stored = storedTZ();
   const q = new URLSearchParams(peekReturnSearch());
   const linkTZ = q.get("tz");
-  const zone = linkTZ && knownZone(linkTZ) ? linkTZ : stored;
-  if (linkTZ && knownZone(linkTZ)) {
+  const canonLink = linkTZ ? canonicalZone(linkTZ) : null;
+  const zone = canonLink ?? stored;
+  if (canonLink) {
     try {
-      localStorage.setItem(TZ_KEY, linkTZ);
+      localStorage.setItem(TZ_KEY, canonLink);
     } catch {
       /* private mode */
     }
@@ -191,7 +204,8 @@ function storedTZ(): string {
   try {
     if (typeof localStorage === "undefined") return "UTC";
     const value = localStorage.getItem(TZ_KEY);
-    if (value && knownZone(value)) return value;
+    const canon = value ? canonicalZone(value) : null;
+    if (canon) return canon;
   } catch {
     /* unavailable */
   }

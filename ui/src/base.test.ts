@@ -19,3 +19,8 @@ test("page base comes from the browser path", () => {
 test("rooted uses the current page when window is set", () => {
   expect(rooted("/openapi.json")).toBe("/openapi.json");
 });
+
+test("pageBase strips /index.html", () => {
+  expect(pageBase("/index.html")).toBe("");
+  expect(pageBase("/app/index.html")).toBe("/app");
+});

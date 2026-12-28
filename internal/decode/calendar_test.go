@@ -195,3 +195,22 @@ func TestCalendarDayErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestNextIntervalMidnightDSTSpringForward(t *testing.T) {
+	start := time.Date(2026, 3, 8, 4, 0, 0, 0, time.UTC)
+	end := time.Date(2026, 3, 9, 4, 0, 0, 0, time.UTC)
+	starts, err := IntervalStarts(start, end, 23, "h", "America/Havana")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantMid := time.Date(2026, 3, 8, 5, 0, 0, 0, time.UTC)
+	found := false
+	for _, s := range starts {
+		if s.Equal(wantMid) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("skipped midnight spring-forward bucket %v: got %v", wantMid, starts)
+	}
+}

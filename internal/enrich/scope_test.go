@@ -56,6 +56,10 @@ func TestClassify(t *testing.T) {
 		{"100.127.255.255", ScopeShared},
 
 		{"192.0.2.0", ScopeDocumentation},
+		{"fe80::1%eth0", ScopeLinkLocal},
+		{"ff02::1%eth0", ScopeMulticast},
+		{"::1%lo", ScopeLoopback},
+		{"fd00::1%eth0", ScopePrivate},
 		{"192.0.2.1", ScopeDocumentation},
 		{"198.51.100.1", ScopeDocumentation},
 		{"203.0.113.1", ScopeDocumentation},

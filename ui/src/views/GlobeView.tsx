@@ -1,4 +1,4 @@
-import { type JSX, useEffect, useState } from "react";
+import { type JSX, memo, useEffect, useMemo, useRef, useState } from "react";
 import Globe from "react-globe.gl";
 import { feature } from "topojson-client";
 import world from "world-atlas/countries-50m.json";
@@ -32,6 +32,8 @@ export function GlobeView(props: GlobeViewProps): JSX.Element {
   const [data, setData] = useState<GeoResponse | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [loading, setLoading] = useState(true);
+  const filtersRef = useRef(props.filters);
+  filtersRef.current = props.filters;
   if (seen !== key) {
     setSeen(key);
     setData(null);
@@ -40,7 +42,7 @@ export function GlobeView(props: GlobeViewProps): JSX.Element {
   }
   useEffect(() => {
     let cancel = false;
-    fetchGeo(props.filters)
+    fetchGeo(filtersRef.current)
       .then((body) => {
         if (cancel) return;
         setData(body);
@@ -56,7 +58,7 @@ export function GlobeView(props: GlobeViewProps): JSX.Element {
     return () => {
       cancel = true;
     };
-  }, [key, props.filters]);
+  }, [key]);
 
   return (
     <section>
@@ -69,19 +71,23 @@ export function GlobeView(props: GlobeViewProps): JSX.Element {
   );
 }
 
-function Sphere({ data }: { data: GeoResponse }): JSX.Element {
-  const countries = data.countries ?? [];
-  const max = largestDecimal(countries.map((country) => country.octets));
-  const byId = new Map(countries.map((country) => [country.iso_num, country]));
-  const arcs = pathArcs((data.paths ?? []).slice(0, 100));
-  const cap = (polygon: object) => colorForOctets(octetsFor(polygon, byId), max);
+const Sphere = memo(function Sphere({ data }: { data: GeoResponse }): JSX.Element {
+  const { arcs, cap } = useMemo(() => {
+    const countries = data.countries ?? [];
+    const max = largestDecimal(countries.map((country) => country.octets));
+    const byId = new Map(countries.map((country) => [country.iso_num, country]));
+    return {
+      arcs: pathArcs((data.paths ?? []).slice(0, 100)),
+      cap: (polygon: object) => colorForOctets(octetsFor(polygon, byId), max),
+    };
+  }, [data]);
   return (
     <div className="globe">
       {/* A truthy image or tile URL is fetched. Omitting the props keeps the black sphere and leaves tiles off. */}
       <Globe width={800} height={420} polygonsData={polygons} polygonCapColor={cap} arcsData={arcs} />
     </div>
   );
-}
+});
 
 function octetsFor(polygon: object, byId: Map<string, { octets: string }>): string | undefined {
   if (!("id" in polygon)) return undefined;

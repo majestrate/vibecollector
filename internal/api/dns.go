@@ -117,6 +117,10 @@ func (s *Server) handleDNSNames(w http.ResponseWriter, r *http.Request) {
 	if !s.dnsReady(w, r) {
 		return
 	}
+	if name := r.URL.Query().Get("name"); name != "" {
+		s.serveDNSNameHistory(w, r, name)
+		return
+	}
 	rg, err := parseDNSRange(r)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_range"})
@@ -151,6 +155,10 @@ func (s *Server) handleDNSName(w http.ResponseWriter, r *http.Request) {
 	if !s.dnsReady(w, r) {
 		return
 	}
+	s.serveDNSNameHistory(w, r, r.PathValue("name"))
+}
+
+func (s *Server) serveDNSNameHistory(w http.ResponseWriter, r *http.Request, name string) {
 	rg, err := parseDNSRange(r)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_range"})
@@ -161,7 +169,6 @@ func (s *Server) handleDNSName(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_filter"})
 		return
 	}
-	name := r.PathValue("name")
 	rows, err := s.dns.NameHistory(r.Context(), rg, name, limit)
 	if err != nil {
 		writeQueryErr(w, err)

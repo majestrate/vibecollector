@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/netip"
 	"slices"
+	"sync"
 
 	"github.com/oschwald/maxminddb-golang/v2"
 
@@ -35,9 +36,9 @@ const DefaultReleaseURL = "https://api.github.com/repos/sapics/ip-location-db/re
 
 // DB looks up autonomous system number and organization in one MMDB file.
 // Open also builds an in-memory map from ASN to the prefixes in that file.
-// Lookup, Record, and Prefixes are safe for concurrent callers.
-// Close is not. It must run only after the last Lookup or Record has returned.
+// Lookup, Record, Prefixes, and Close are safe for concurrent callers.
 type DB struct {
+	mu    sync.RWMutex
 	path  string
 	r     *maxminddb.Reader
 	byASN map[uint32]asnNets
@@ -113,7 +114,7 @@ func (db *DB) Lookup(ctx context.Context, ip netip.Addr) enrich.Result {
 // A nil DB or a closed file returns OutcomeError with ErrCode "lookup".
 func (db *DB) Record(ctx context.Context, ip netip.Addr) (enrich.Result, netip.Prefix) {
 	out := enrich.Result{Provider: enrich.ProviderASN}
-	if db == nil || db.r == nil {
+	if db == nil {
 		out.Kind = flow.OutcomeError
 		out.ErrCode = "lookup"
 		return out, netip.Prefix{}
@@ -121,6 +122,13 @@ func (db *DB) Record(ctx context.Context, ip netip.Addr) (enrich.Result, netip.P
 	if ctx != nil && ctx.Err() != nil {
 		out.Kind = flow.OutcomeError
 		out.ErrCode = "timeout"
+		return out, netip.Prefix{}
+	}
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if db.r == nil {
+		out.Kind = flow.OutcomeError
+		out.ErrCode = "lookup"
 		return out, netip.Prefix{}
 	}
 	res := db.r.Lookup(ip.Unmap())
@@ -225,9 +233,14 @@ func comparePrefix(a, b netip.Prefix) int {
 }
 
 // Close releases the database mapping. It returns the reader error.
-// A nil DB returns nil. Close must not run concurrent with Lookup or Record.
+// A nil DB returns nil. Close waits for in-flight Lookup and Record calls before unmapping.
 func (db *DB) Close() error {
-	if db == nil || db.r == nil {
+	if db == nil {
+		return nil
+	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if db.r == nil {
 		return nil
 	}
 	err := db.r.Close()

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { calendarRange, civilInstant } from "./filters";
+import { calendarRange, canonicalZone, civilInstant, knownZone } from "./filters";
 
 describe("calendar", () => {
   test("fold and gap instants", () => {
@@ -33,5 +33,15 @@ describe("calendar", () => {
     expect(() => calendarRange("2026-02-31", "UTC")).toThrow(RangeError);
     expect(() => calendarRange("2026-03-08", "Not/A_Zone")).toThrow(RangeError);
     expect(() => civilInstant("2026-03-08T02:30:00", "Not/A_Zone")).toThrow(RangeError);
+  });
+
+  test("canonicalZone normalizes casing and rejects offset strings", () => {
+    expect(canonicalZone("")).toBe("UTC");
+    expect(canonicalZone("utc")).toBe("UTC");
+    expect(canonicalZone("america/new_york")).toBe("America/New_York");
+    expect(canonicalZone("+05:00")).toBeNull();
+    expect(canonicalZone("-04:00")).toBeNull();
+    expect(knownZone("+05:00")).toBe(false);
+    expect(knownZone("america/new_york")).toBe(true);
   });
 });

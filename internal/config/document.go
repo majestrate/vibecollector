@@ -11,7 +11,15 @@ import (
 // The issuer is http:// plus the default HTTP listen address.
 // It does not read a file, bind a socket, or open the database.
 func Default() (*Config, error) {
-	return Load(Flags{})
+	c := &Config{}
+	applyDefaults(c)
+	if err := applyPublic(c); err != nil {
+		return nil, err
+	}
+	if err := validate(c); err != nil {
+		return nil, err
+	}
+	return c, nil
 }
 
 // Document renders c as TOML that Load accepts.

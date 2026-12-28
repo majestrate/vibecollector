@@ -1050,3 +1050,50 @@ func mustTime(t *testing.T, s string) time.Time {
 	}
 	return tm
 }
+
+func TestV9RegressionFixes(t *testing.T) {
+	ip := netip.MustParseAddr("192.0.2.55")
+	at := time.Unix(1_700_000_000, 0).UTC()
+
+	// 1. Retry does not overwrite newer template with stale Template FlowSet.
+	cache := mustCache(t)
+	newTpl := template.Template{
+		Fields:   []template.Field{{Type: 8, Length: 4}, {Type: 12, Length: 4}, {Type: 2, Length: 4}},
+		Received: at,
+	}
+	if _, _, err := cache.Put(template.Key{Exporter: ip, Domain: 1, Version: 9, ID: 256}, newTpl); err != nil {
+		t.Fatal(err)
+	}
+	stalePkt := append(header(1, 0, 1_700_000_000, 1, 1), flowSet(0, templateBody(256, [][2]uint16{{1, 4}, {2, 4}}))...)
+	if _, _, _, err := Parse(datagram(stalePkt, ip, at), cache, nil, nil, nil, true, time.Hour, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	gotTpl, ok := cache.Get(template.Key{Exporter: ip, Domain: 1, Version: 9, ID: 256})
+	if !ok || len(gotTpl.Fields) != 3 || gotTpl.Fields[0].Type != 8 {
+		t.Fatalf("retry overwrote template: %+v", gotTpl)
+	}
+
+	// 2. Non-sampling Options Data does not erase cached sampling rate.
+	samples := sampling.NewCache()
+	samples.Put(sampling.SampleKey{Exporter: ip, Domain: 1, Scope: "device"}, sampling.Sample{N: 100, Sampled: true})
+	optPkt := append(header(2, 0, 1_700_000_000, 2, 1), flowSet(1, optionsBody(260, 4, 4, [][2]uint16{{1, 4}, {10, 4}}))...)
+	optPkt = append(optPkt, flowSet(260, make([]byte, 8))...)
+	if _, _, _, err := Parse(datagram(optPkt, ip, at), mustCache(t), samples, nil, nil, false, time.Hour, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if s, ok := samples.Lookup(ip, 1, []string{"device"}); !ok || s.N != 100 || !s.Sampled {
+		t.Fatalf("non-sampling options erased rate: %+v %v", s, ok)
+	}
+
+	// 3. Options Template with scopeLen == 0 is rejected as malformed.
+	counters := obs.NewCounters()
+	badOpt := append(header(1, 0, 1_700_000_000, 3, 1), flowSet(1, optionsBody(261, 0, 4, [][2]uint16{{34, 4}}))...)
+	c2 := mustCache(t)
+	_, _, _, _ = Parse(datagram(badOpt, ip, at), c2, nil, nil, counters, false, time.Hour, time.Second)
+	if _, ok := c2.Get(template.Key{Exporter: ip, Domain: 1, Version: 9, ID: 261}); ok {
+		t.Fatal("installed options template with scopeLen == 0")
+	}
+	if counters.Snapshot()[obs.Malformed] == 0 {
+		t.Fatal("scopeLen == 0 did not increment malformed")
+	}
+}

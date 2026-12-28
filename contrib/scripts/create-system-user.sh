@@ -55,17 +55,17 @@ create_system_user() {
         systemd-sysusers /usr/lib/sysusers.d/vibecollector.conf
     elif have adduser && adduser --version 2>/dev/null | grep -qi 'debian'; then
         # Debian/Ubuntu adduser: system uid, no password, nologin
-        adduser --system --quiet \
+        adduser --system --group --quiet \
                 --home "$home" --no-create-home \
                 --shell /usr/sbin/nologin \
                 --gecos "$desc" "$name"
     elif have useradd; then
         # RHEL/Fedora/SUSE fallback
-        useradd -r "$name" -d "$home" -s /usr/sbin/nologin \
+        useradd -r -U -d "$home" -s /usr/sbin/nologin \
                 -c "$desc" -M "$name"
     elif have addgroup; then
         # Alpine/busybox
-        adduser -S -D -H -h "$home" -s /sbin/nologin -G "$name" -g "$desc" "$name"
+        adduser -S -D -H -h "$home" -s /sbin/nologin -G "$groupname" -g "$desc" "$name"
     else
         echo "no way to create user" >&2
     fi

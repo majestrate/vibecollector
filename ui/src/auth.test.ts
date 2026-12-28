@@ -227,3 +227,15 @@ test("a rejected client secret opens the credentials form", async () => {
   expect(clientCreds()?.clientSecret).toBe("s3cret");
   expect(accessToken()).toBeNull();
 });
+
+test("setAuthError swallows sessionStorage write errors", async () => {
+  const { setAuthError } = await import("./auth");
+  vi.stubGlobal("sessionStorage", {
+    getItem: () => null,
+    setItem: () => {
+      throw new Error("QuotaExceededError");
+    },
+    removeItem: () => {},
+  });
+  expect(() => setAuthError("boom")).not.toThrow();
+});

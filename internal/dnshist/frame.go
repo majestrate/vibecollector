@@ -8,11 +8,15 @@ import (
 )
 
 const (
-	etherIPv4 = 0x0800
-	etherIPv6 = 0x86dd
-	ipUDP     = 17
-	ipTCP     = 6
-	dnsPort   = 53
+	etherIPv4    = 0x0800
+	etherIPv6    = 0x86dd
+	etherVLAN    = 0x8100
+	etherQinQ    = 0x88a8
+	ipUDP        = 17
+	ipTCP        = 6
+	dnsPort      = 53
+	maxTCPFlows  = 4096
+	maxTCPBuffer = 128 * 1024
 )
 
 // Decoder turns captured network-layer packets into DNS events.
@@ -22,8 +26,10 @@ type Decoder struct {
 }
 
 type tcpBuf struct {
-	buf []byte
-	at  time.Time
+	buf     []byte
+	at      time.Time
+	hasSeq  bool
+	nextSeq uint32
 }
 
 // NewDecoder returns a decoder with an empty TCP hold table.
@@ -58,7 +64,11 @@ func (d *Decoder) decodeUDP(now time.Time, iface string, ipver int, src, dst net
 	if sport != dnsPort && dport != dnsPort {
 		return nil
 	}
-	dns := payload[8:]
+	udpLen := int(binary.BigEndian.Uint16(payload[4:6]))
+	if udpLen < 8 || udpLen > len(payload) {
+		return nil
+	}
+	dns := payload[8:udpLen]
 	ev := Event{Time: now, Iface: iface, IPVer: ipver, Proto: "udp", Src: src, SrcPort: sport, Dst: dst, DstPort: dport, Raw: append([]byte(nil), dns...)}
 	msg, err := Parse(dns)
 	if err != nil {
@@ -82,17 +92,54 @@ func (d *Decoder) decodeTCP(now time.Time, iface string, ipver int, src, dst net
 	if off < 20 || off > len(payload) {
 		return []Event{{Time: now, Iface: iface, IPVer: ipver, Proto: "tcp", Src: src, SrcPort: sport, Dst: dst, DstPort: dport, Failure: "short tcp header", Raw: append([]byte(nil), payload...)}}
 	}
+	seq := binary.BigEndian.Uint32(payload[4:8])
+	flags := payload[13]
+	const (
+		tcpFIN = 0x01
+		tcpSYN = 0x02
+		tcpRST = 0x04
+	)
+	key := fmt.Sprintf("%s|%s|%d|%s|%d", iface, src, sport, dst, dport)
+	if flags&(tcpSYN|tcpRST) != 0 {
+		delete(d.tcp, key)
+	}
 	data := payload[off:]
 	if len(data) == 0 {
+		if flags&(tcpFIN|tcpRST) != 0 {
+			delete(d.tcp, key)
+		}
 		return nil
 	}
-	key := fmt.Sprintf("%s|%s|%d|%s|%d", iface, src, sport, dst, dport)
 	hold := d.tcp[key]
 	if hold == nil {
+		if len(d.tcp) >= maxTCPFlows {
+			d.expireTCP(now)
+			if len(d.tcp) >= maxTCPFlows {
+				return nil
+			}
+		}
 		hold = &tcpBuf{}
 		d.tcp[key] = hold
 	}
+	if hold.hasSeq {
+		// Ignore exact or fully overlapped retransmissions (signed 32-bit diff).
+		diff := int32(seq - hold.nextSeq)
+		if diff < 0 {
+			overlap := int(-diff)
+			if overlap >= len(data) {
+				return nil
+			}
+			data = data[overlap:]
+			seq = hold.nextSeq
+		}
+	}
+	if len(hold.buf)+len(data) > maxTCPBuffer {
+		delete(d.tcp, key)
+		return nil
+	}
 	hold.buf = append(hold.buf, data...)
+	hold.nextSeq = seq + uint32(len(data))
+	hold.hasSeq = true
 	hold.at = now
 	var out []Event
 	for {
@@ -101,14 +148,17 @@ func (d *Decoder) decodeTCP(now time.Time, iface string, ipver int, src, dst net
 		}
 		n := int(binary.BigEndian.Uint16(hold.buf[:2]))
 		if n == 0 {
-			hold.buf = hold.buf[2:]
+			copy(hold.buf, hold.buf[2:])
+			hold.buf = hold.buf[:len(hold.buf)-2]
 			continue
 		}
 		if len(hold.buf) < 2+n {
 			break
 		}
 		dns := append([]byte(nil), hold.buf[2:2+n]...)
-		hold.buf = hold.buf[2+n:]
+		rem := len(hold.buf) - (2 + n)
+		copy(hold.buf, hold.buf[2+n:])
+		hold.buf = hold.buf[:rem]
 		ev := Event{Time: now, Iface: iface, IPVer: ipver, Proto: "tcp", Src: src, SrcPort: sport, Dst: dst, DstPort: dport, Raw: dns}
 		msg, err := Parse(dns)
 		if err != nil {
@@ -118,8 +168,10 @@ func (d *Decoder) decodeTCP(now time.Time, iface string, ipver int, src, dst net
 		}
 		out = append(out, ev)
 	}
-	if len(hold.buf) == 0 {
+	if len(hold.buf) == 0 && flags&tcpFIN != 0 {
 		delete(d.tcp, key)
+	} else if len(hold.buf) == 0 {
+		hold.buf = nil
 	}
 	d.expireTCP(now)
 	return out
@@ -134,6 +186,13 @@ func (d *Decoder) expireTCP(now time.Time) {
 }
 
 func splitIP(etherType uint16, pkt []byte) (src, dst netip.Addr, proto uint8, payload []byte, ipver int, ok bool) {
+	for etherType == etherVLAN || etherType == etherQinQ {
+		if len(pkt) < 4 {
+			return netip.Addr{}, netip.Addr{}, 0, nil, 0, false
+		}
+		etherType = binary.BigEndian.Uint16(pkt[2:4])
+		pkt = pkt[4:]
+	}
 	switch etherType {
 	case etherIPv4:
 		if len(pkt) < 20 {
@@ -144,14 +203,11 @@ func splitIP(etherType uint16, pkt []byte) (src, dst netip.Addr, proto uint8, pa
 			return netip.Addr{}, netip.Addr{}, 0, nil, 0, false
 		}
 		frag := binary.BigEndian.Uint16(pkt[6:8])
-		if frag&0x1fff != 0 {
+		if frag&0x3fff != 0 {
 			return netip.Addr{}, netip.Addr{}, 0, nil, 0, false
 		}
 		total := int(binary.BigEndian.Uint16(pkt[2:4]))
-		if total > len(pkt) {
-			total = len(pkt)
-		}
-		if total < ihl {
+		if total < ihl || total > len(pkt) {
 			return netip.Addr{}, netip.Addr{}, 0, nil, 0, false
 		}
 		src = netip.AddrFrom4([4]byte(pkt[12:16]))
@@ -168,7 +224,7 @@ func splitIP(etherType uint16, pkt []byte) (src, dst netip.Addr, proto uint8, pa
 		plen := int(binary.BigEndian.Uint16(pkt[4:6]))
 		end := 40 + plen
 		if end > len(pkt) {
-			end = len(pkt)
+			return netip.Addr{}, netip.Addr{}, 0, nil, 0, false
 		}
 		for next == 0 || next == 43 || next == 60 {
 			if off+2 > end {

@@ -2,6 +2,8 @@ package utils
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -88,4 +90,19 @@ func TestStartVacuumProgressPhaseChange(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("missing writing phase:\n%s", buf.String())
+}
+
+func TestSQLGateShareContextCancelsDuringLock(t *testing.T) {
+	var g SQLGate
+	g.Init()
+	if err := g.Lock(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer g.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	_, err := g.ShareContext(ctx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded while locked, got %v", err)
+	}
 }

@@ -127,11 +127,9 @@ func (db *DB) Close() error {
 	if db == nil || db.pool == nil {
 		return nil
 	}
+	_ = db.gate.Lock(context.Background())
+	defer db.gate.Unlock()
 	db.stmts.close()
-	db.stmts = nil
-	db.stmtText = nil
-	db.deferredSQL = nil
-	db.apiSecret = nil
 	return db.pool.Close()
 }
 

@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/oschwald/maxminddb-golang/v2"
 
@@ -43,9 +44,9 @@ const DefaultChecksumURLv6 = "https://github.com/sapics/ip-location-db/releases/
 const DefaultReleaseURL = iptoasn.DefaultReleaseURL
 
 // DB looks up country, region, city, and coordinates in the two city files.
-// Either file may be absent. Lookup, Name, and Path are safe for concurrent callers.
-// Close is not. It must run only after the last Lookup has returned.
+// Either file may be absent. Lookup, Name, Path, and Close are safe for concurrent callers.
 type DB struct {
+	mu     sync.RWMutex
 	v4Path string
 	v6Path string
 	v4     *maxminddb.Reader
@@ -155,6 +156,8 @@ func (db *DB) Lookup(ctx context.Context, ip netip.Addr) enrich.Result {
 		out.ErrCode = "timeout"
 		return out
 	}
+	db.mu.RLock()
+	defer db.mu.RUnlock()
 	ip = ip.Unmap()
 	r := db.v6
 	if ip.Is4() {
@@ -200,11 +203,13 @@ func (db *DB) Lookup(ctx context.Context, ip netip.Addr) enrich.Result {
 }
 
 // Close releases both database mappings. It returns the first reader error.
-// A nil DB returns nil. Close must not run concurrent with Lookup.
+// A nil DB returns nil. Close waits for in-flight Lookup calls before unmapping.
 func (db *DB) Close() error {
 	if db == nil {
 		return nil
 	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
 	var err error
 	if db.v4 != nil {
 		err = db.v4.Close()

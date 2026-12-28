@@ -50,6 +50,10 @@ export function App(): ReactElement {
             navRef.current("/credentials", { replace: true });
             return;
           }
+          if (attempt > 0) {
+            await startLogin();
+            return;
+          }
           const went = await finishCallback(location.search, () => cancel, (next) => {
             navRef.current(next, { replace: true });
           });
@@ -57,7 +61,11 @@ export function App(): ReactElement {
           return;
         }
         if (!clientCreds()) {
-          rememberReturn();
+          try {
+            rememberReturn();
+          } catch {
+            /* storage unavailable */
+          }
           navRef.current("/credentials", { replace: true });
           return;
         }

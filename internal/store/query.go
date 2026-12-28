@@ -780,7 +780,7 @@ func geoUnsupported(f Filter) bool {
 
 func (q *Query) timeseriesRollup(ctx context.Context, f Filter, out Timeseries) (Timeseries, error) {
 	stmt := q.db.stmts.timeseriesRollup1m
-	if out.Grain == "1h" {
+	if out.Grain == "1h" && !needsSubHourRollup(f) {
 		stmt = q.db.stmts.timeseriesRollup1h
 	}
 	pts, err := q.scanPoints(ctx, stmt, timeseriesRollupArgs(f)...)
@@ -788,6 +788,19 @@ func (q *Query) timeseriesRollup(ctx context.Context, f Filter, out Timeseries) 
 		return out, err
 	}
 	return finishTimeseries(out, f, pts)
+}
+
+func needsSubHourRollup(f Filter) bool {
+	if f.IntervalN <= 0 || f.TZ == "" || f.TZ == "UTC" {
+		return false
+	}
+	loc, err := time.LoadLocation(f.TZ)
+	if err != nil {
+		return false
+	}
+	_, offStart := f.Start.In(loc).Zone()
+	_, offEnd := f.End.In(loc).Zone()
+	return offStart%3600 != 0 || offEnd%3600 != 0
 }
 
 func (q *Query) timeseriesFlows(ctx context.Context, f Filter, out Timeseries) (Timeseries, error) {
@@ -881,8 +894,10 @@ func (q *Query) talkersRollup(ctx context.Context, f Filter, by string, lim int,
 	if err != nil {
 		return out, err
 	}
-	out.OtherOctets = other
 	out.Approximate = other != 0
+	if addr == "" {
+		out.OtherOctets = other
+	}
 	return out, nil
 }
 
@@ -941,8 +956,12 @@ func (q *Query) asnsRollup(ctx context.Context, f Filter, lim int, out ASNs) (AS
 func (q *Query) asnsFlows(ctx context.Context, f Filter, lim int, out ASNs) (ASNs, error) {
 	suffix := flowReadSuffix(f)
 	side := flowRangeArgsFor(f, suffix, true)
+	asn := int64(-1)
+	if f.ASN != nil {
+		asn = int64(*f.ASN)
+	}
 	args := append(append([]any{}, side...), side...)
-	args = append(args, lim)
+	args = append(args, asn, asn, lim)
 	rows, err := q.scanASNs(ctx, q.db.stmts.asnsFlowsReads.stmt(f), args...)
 	if err != nil {
 		return out, err
@@ -986,13 +1005,13 @@ func (q *Query) repRollup(ctx context.Context, f Filter, lim int, out Reputation
 		return out, err
 	}
 	out.Rows = rows
+	other, err := q.oneUint(ctx, q.db.stmts.repOther, f.Start.UnixMilli(), f.End.UnixMilli())
+	if err != nil {
+		return out, err
+	}
+	out.Approximate = other != 0
 	if f.Reputation == nil {
-		other, err := q.oneUint(ctx, q.db.stmts.repOther, f.Start.UnixMilli(), f.End.UnixMilli())
-		if err != nil {
-			return out, err
-		}
 		out.OtherOctets = other
-		out.Approximate = other != 0
 	}
 	return out, nil
 }

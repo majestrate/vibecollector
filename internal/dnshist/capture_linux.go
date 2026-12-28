@@ -4,6 +4,7 @@ package dnshist
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"net"
 	"sync"
@@ -18,6 +19,7 @@ type Capture struct {
 	db       *DB
 	fds      []int
 	ifaces   []string
+	loopback []bool
 	captured atomic.Int64
 	dropped  atomic.Int64
 	failures atomic.Int64
@@ -48,6 +50,7 @@ func StartCapture(ctx context.Context, db *DB) (*Capture, error) {
 		}
 		c.fds = append(c.fds, fd)
 		c.ifaces = append(c.ifaces, iface.Name)
+		c.loopback = append(c.loopback, iface.Flags&net.FlagLoopback != 0)
 	}
 	if len(c.fds) == 0 {
 		return nil, fmt.Errorf("dnshist: no up interface")
@@ -80,7 +83,9 @@ func openPacket(ifindex int) (int, error) {
 }
 
 func htons(v uint16) uint16 {
-	return v<<8 | v>>8
+	var b [2]byte
+	binary.BigEndian.PutUint16(b[:], v)
+	return binary.NativeEndian.Uint16(b[:])
 }
 
 // Run reads packets until ctx is canceled, then ends the session.
@@ -90,7 +95,7 @@ func (c *Capture) Run(ctx context.Context) error {
 	errc := make(chan error, len(c.fds))
 	for i, fd := range c.fds {
 		wg.Add(1)
-		go func(fd int, iface string) {
+		go func(fd int, iface string, isLoopback bool) {
 			defer wg.Done()
 			dec := NewDecoder()
 			buf := make([]byte, 65535)
@@ -110,13 +115,19 @@ func (c *Capture) Run(ctx context.Context) error {
 					return
 				}
 				sll, _ := from.(*unix.SockaddrLinklayer)
+				if isLoopback && sll != nil && sll.Pkttype == unix.PACKET_OUTGOING {
+					continue
+				}
 				ether := uint16(0)
 				if sll != nil {
 					ether = ntohs(sll.Protocol)
 				}
+				evs := dec.Decode(time.Now().UTC(), iface, ether, buf[:n])
+				if len(evs) == 0 {
+					continue
+				}
 				c.captured.Add(1)
-				pkt := append([]byte(nil), buf[:n]...)
-				for _, ev := range dec.Decode(time.Now().UTC(), iface, ether, pkt) {
+				for _, ev := range evs {
 					select {
 					case events <- ev:
 					default:
@@ -124,7 +135,7 @@ func (c *Capture) Run(ctx context.Context) error {
 					}
 				}
 			}
-		}(fd, c.ifaces[i])
+		}(fd, c.ifaces[i], c.loopback[i])
 	}
 	go func() {
 		wg.Wait()
@@ -159,5 +170,7 @@ func (c *Capture) closeFDs() {
 }
 
 func ntohs(v uint16) uint16 {
-	return v<<8 | v>>8
+	var b [2]byte
+	binary.NativeEndian.PutUint16(b[:], v)
+	return binary.BigEndian.Uint16(b[:])
 }

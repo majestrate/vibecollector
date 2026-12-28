@@ -278,8 +278,8 @@ func TestOpenAdoptsLegacySchema(t *testing.T) {
 	if err := db.pool.QueryRow(`SELECT max(version_id) FROM goose_db_version WHERE is_applied = 1`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 2 {
-		t.Fatalf("goose version = %d, want 2", version)
+	if version != 3 {
+		t.Fatalf("goose version = %d, want 3", version)
 	}
 	if _, err := db.BeginSession(context.Background()); err != nil {
 		t.Fatal(err)
@@ -322,7 +322,7 @@ func TestOpenLogsMigrationStages(t *testing.T) {
 	}
 	defer db.Close()
 	got = buf.String()
-	if !strings.Contains(got, `"msg":"dns migrations"`) || !strings.Contains(got, `"current":2`) || !strings.Contains(got, `"target":2`) {
+	if !strings.Contains(got, `"msg":"dns migrations"`) || !strings.Contains(got, `"current":3`) || !strings.Contains(got, `"target":3`) {
 		t.Fatalf("reopen logs:\n%s", got)
 	}
 	if strings.Contains(got, `"msg":"dns migration applying"`) {
@@ -354,4 +354,103 @@ func ipv4UDP(src, dst netip.Addr, sport, dport uint16, payload []byte) []byte {
 	copy(ip[16:20], dst.AsSlice())
 	copy(ip[20:], udp)
 	return ip
+}
+
+func TestSubsecondRangeOrderSweepAndSuffix(t *testing.T) {
+	db, err := Open(config.DNS{Database: filepath.Join(t.TempDir(), "dns.db"), Retention: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	if _, err := db.BeginSession(ctx); err != nil {
+		t.Fatal(err)
+	}
+	client := netip.MustParseAddr("127.0.0.1")
+	server := netip.MustParseAddr("127.0.0.53")
+
+	start := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	inRangeSubsec := start.Add(500 * time.Millisecond)
+	afterEndSubsec := end.Add(500 * time.Millisecond)
+
+	q1, err := Parse(encodeQuery(10, "www.example.com", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1, err := Parse(encodeResponse(10, "www.example.com", 1, netip.MustParseAddr("93.184.216.34")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q2, err := Parse(encodeQuery(11, "outside.example.com", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	qRoot, err := Parse(encodeQuery(12, ".", 2))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Write query before retention cutoff and paired response after cutoff to test Sweep FK handling.
+	if err := db.Write(ctx, Event{Time: inRangeSubsec, Iface: "lo", IPVer: 4, Proto: "udp", Src: client, SrcPort: 40000, Dst: server, DstPort: 53, Message: &q1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(ctx, Event{Time: inRangeSubsec.Add(2 * time.Second), Iface: "lo", IPVer: 4, Proto: "udp", Src: server, SrcPort: 53, Dst: client, DstPort: 40000, Message: &r1}); err != nil {
+		t.Fatal(err)
+	}
+	// Stale query >5s old should NOT pair.
+	q3, _ := Parse(encodeQuery(13, "stale.example.com", 1))
+	r3, _ := Parse(encodeResponse(13, "stale.example.com", 1, netip.MustParseAddr("93.184.216.35")))
+	if err := db.Write(ctx, Event{Time: inRangeSubsec, Iface: "lo", IPVer: 4, Proto: "udp", Src: client, SrcPort: 40001, Dst: server, DstPort: 53, Message: &q3}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(ctx, Event{Time: inRangeSubsec.Add(10 * time.Second), Iface: "lo", IPVer: 4, Proto: "udp", Src: server, SrcPort: 53, Dst: client, DstPort: 40001, Message: &r3}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(ctx, Event{Time: inRangeSubsec.Add(1 * time.Second), Iface: "lo", IPVer: 4, Proto: "udp", Src: client, SrcPort: 40002, Dst: server, DstPort: 53, Message: &qRoot}); err != nil {
+		t.Fatal(err)
+	}
+	// Event at end + 500ms must be excluded from [start, end).
+	if err := db.Write(ctx, Event{Time: afterEndSubsec, Iface: "lo", IPVer: 4, Proto: "udp", Src: client, SrcPort: 40003, Dst: server, DstPort: 53, Message: &q2}); err != nil {
+		t.Fatal(err)
+	}
+
+	q, err := NewQuery(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Subsecond range check: all 5 in-range events included, afterEndSubsec excluded.
+	page, err := q.Messages(ctx, MessageFilter{Range: Range{Start: start, End: end}, Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Messages) != 5 {
+		t.Fatalf("want 5 in-range messages, got %d", len(page.Messages))
+	}
+	// Check r3 was NOT paired (>5s window).
+	for _, m := range page.Messages {
+		if m.DNSID == 13 && m.QR == "response" && m.QueryMessageID != nil {
+			t.Fatalf("response 10s later should not have paired: %+v", m)
+		}
+	}
+	// Suffix filter ".example.com" matches www.example.com. and stale.example.com.
+	suf, err := q.Messages(ctx, MessageFilter{Range: Range{Start: start, End: end}, Name: ".example.com", Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(suf.Messages) != 4 {
+		t.Fatalf("suffix .example.com want 4, got %d", len(suf.Messages))
+	}
+	// Root filter "." matches only root query, not everything.
+	root, err := q.Messages(ctx, MessageFilter{Range: Range{Start: start, End: end}, Name: ".", Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(root.Messages) != 1 || root.Messages[0].QName != "." {
+		t.Fatalf("root filter want 1, got %+v", root.Messages)
+	}
+	// Sweep straddling paired query (inRangeSubsec) and response (inRangeSubsec+2s) succeeds without FK error.
+	if err := db.Sweep(ctx, inRangeSubsec.Add(time.Hour+time.Second)); err != nil {
+		t.Fatalf("Sweep across straddling pair failed: %v", err)
+	}
 }
