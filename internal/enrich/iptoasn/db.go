@@ -35,13 +35,16 @@ const DefaultChecksumURL = "https://github.com/sapics/ip-location-db/releases/do
 const DefaultReleaseURL = "https://api.github.com/repos/sapics/ip-location-db/releases/tags/latest"
 
 // DB looks up autonomous system number and organization in one MMDB file.
-// Open also builds an in-memory map from ASN to the prefixes in that file.
+// The reverse map from ASN to prefixes is built lazily on the first Prefixes
+// call and cached in memory for subsequent calls.
 // Lookup, Record, Prefixes, and Close are safe for concurrent callers.
 type DB struct {
-	mu    sync.RWMutex
-	path  string
-	r     *maxminddb.Reader
-	byASN map[uint32]asnNets
+	indexMu sync.Mutex
+	mu      sync.RWMutex
+	path    string
+	r       *maxminddb.Reader
+	indexed bool
+	byASN   map[uint32]asnNets
 }
 
 type asnRecord struct {
@@ -56,12 +59,12 @@ type asnNets struct {
 	prefixes []netip.Prefix
 }
 
-// Open opens path, checks that the file is a readable MMDB, and indexes prefixes by ASN.
+// Open opens path and checks that the file is a readable MMDB.
 // path is the file the caller names. An empty path, a missing file, an
 // empty file, and a file that is not a valid database return an error.
 // A missing file returns an error that reports os.ErrNotExist.
-// A record that cannot be decoded returns that error and closes the file.
-// A record whose number is 0 or does not fit in uint32 is left out of the index.
+// The reverse prefix index used by Prefixes is deferred until the first
+// Prefixes call so startup does not allocate that table unless needed.
 // The caller closes the returned DB.
 func Open(path string) (*DB, error) {
 	if path == "" {
@@ -75,12 +78,7 @@ func Open(path string) (*DB, error) {
 		_ = r.Close()
 		return nil, err
 	}
-	db := &DB{path: path, r: r, byASN: map[uint32]asnNets{}}
-	if err := db.buildIndex(); err != nil {
-		_ = r.Close()
-		return nil, err
-	}
-	return db, nil
+	return &DB{path: path, r: r}, nil
 }
 
 // Name returns the ASN provider name.
@@ -163,13 +161,60 @@ func (db *DB) Record(ctx context.Context, ip netip.Addr) (enrich.Result, netip.P
 
 // Prefixes returns the networks stored for asn, ordered by address and then prefix length.
 // name is the first non-empty organization stored with those networks.
-// ok is false when asn is absent, including when db is nil.
-// The slice is a copy. Prefixes does not read the file again and does no network I/O.
+// ok is false when asn is absent, including when db is nil or closed before the
+// index was built. The first call builds and caches the in-memory ASN index from
+// the local MMDB without blocking concurrent Lookup or Record calls; subsequent
+// calls read that cache. The returned slice is a copy. Prefixes does no network I/O.
 func (db *DB) Prefixes(asn uint32) (name string, prefixes []netip.Prefix, ok bool) {
 	if db == nil {
 		return "", nil, false
 	}
+	db.mu.RLock()
+	if db.indexed {
+		rec, ok := db.byASN[asn]
+		db.mu.RUnlock()
+		if !ok {
+			return "", nil, false
+		}
+		out := make([]netip.Prefix, len(rec.prefixes))
+		copy(out, rec.prefixes)
+		return rec.name, out, true
+	}
+	db.mu.RUnlock()
+
+	db.indexMu.Lock()
+	defer db.indexMu.Unlock()
+
+	db.mu.RLock()
+	if db.indexed {
+		rec, ok := db.byASN[asn]
+		db.mu.RUnlock()
+		if !ok {
+			return "", nil, false
+		}
+		out := make([]netip.Prefix, len(rec.prefixes))
+		copy(out, rec.prefixes)
+		return rec.name, out, true
+	}
+	if db.r == nil {
+		db.mu.RUnlock()
+		return "", nil, false
+	}
+	idx, err := buildIndex(db.r)
+	db.mu.RUnlock()
+	if err != nil {
+		return "", nil, false
+	}
+
+	db.mu.Lock()
+	if db.r == nil {
+		db.mu.Unlock()
+		return "", nil, false
+	}
+	db.byASN = idx
+	db.indexed = true
 	rec, ok := db.byASN[asn]
+	db.mu.Unlock()
 	if !ok {
 		return "", nil, false
 	}
@@ -180,17 +225,18 @@ func (db *DB) Prefixes(asn uint32) (name string, prefixes []netip.Prefix, ok boo
 
 // buildIndex walks every network once. IPv4 aliases inside an IPv6 database are visited once.
 // A decode error is returned. A number of 0 or above uint32 max is skipped.
-func (db *DB) buildIndex() error {
-	for res := range db.r.Networks() {
+func buildIndex(r *maxminddb.Reader) (map[uint32]asnNets, error) {
+	byASN := map[uint32]asnNets{}
+	for res := range r.Networks() {
 		if err := res.Err(); err != nil {
-			return err
+			return nil, err
 		}
 		if !res.Found() {
 			continue
 		}
 		var rec asnRecord
 		if err := res.Decode(&rec); err != nil {
-			return err
+			return nil, err
 		}
 		if rec.Number == 0 || rec.Number > math.MaxUint32 {
 			continue
@@ -200,14 +246,14 @@ func (db *DB) buildIndex() error {
 			continue
 		}
 		asn := uint32(rec.Number)
-		cur := db.byASN[asn]
+		cur := byASN[asn]
 		if cur.name == "" && rec.Name != "" {
 			cur.name = rec.Name
 		}
 		cur.prefixes = append(cur.prefixes, prefix)
-		db.byASN[asn] = cur
+		byASN[asn] = cur
 	}
-	for asn, cur := range db.byASN {
+	for asn, cur := range byASN {
 		slices.SortFunc(cur.prefixes, comparePrefix)
 		src := append([]netip.Prefix(nil), cur.prefixes...)
 		deduped := make([]netip.Prefix, 0, len(src))
@@ -220,9 +266,9 @@ func (db *DB) buildIndex() error {
 			prev = p
 		}
 		cur.prefixes = deduped
-		db.byASN[asn] = cur
+		byASN[asn] = cur
 	}
-	return nil
+	return byASN, nil
 }
 
 func comparePrefix(a, b netip.Prefix) int {
@@ -232,14 +278,17 @@ func comparePrefix(a, b netip.Prefix) int {
 	return a.Bits() - b.Bits()
 }
 
-// Close releases the database mapping. It returns the reader error.
-// A nil DB returns nil. Close waits for in-flight Lookup and Record calls before unmapping.
+// Close releases the database mapping and any lazily built prefix index.
+// It returns the reader error. A nil DB returns nil. Close waits for in-flight
+// Lookup, Record, and index builds before unmapping.
 func (db *DB) Close() error {
 	if db == nil {
 		return nil
 	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
+	db.byASN = nil
+	db.indexed = false
 	if db.r == nil {
 		return nil
 	}

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 
 	"github.com/maxmind/mmdbwriter"
@@ -160,6 +161,74 @@ func TestOpenRejects(t *testing.T) {
 	}
 	if err := (&DB{}).Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestLazyPrefixIndex(t *testing.T) {
+	path := filepath.Join(t.TempDir(), FileName)
+	writeMMDB(t, path, map[string]mmdbtype.DataType{
+		"8.8.8.0/24": mmdbtype.Map{
+			"autonomous_system_number":       mmdbtype.Uint32(15169),
+			"autonomous_system_organization": mmdbtype.String("GOOGLE"),
+		},
+		"1.1.1.0/24": mmdbtype.Map{
+			"autonomous_system_number":       mmdbtype.Uint32(13335),
+			"autonomous_system_organization": mmdbtype.String("CLOUDFLARENET"),
+		},
+	})
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Open and Lookup must NOT build the reverse prefix index eagerly.
+	if db.indexed || db.byASN != nil {
+		t.Fatalf("index built eagerly at Open: indexed=%v len=%d", db.indexed, len(db.byASN))
+	}
+	if res := db.Lookup(context.Background(), netip.MustParseAddr("8.8.8.8")); res.Kind != flow.OutcomeValue || res.ASN.Number != 15169 {
+		t.Fatalf("lookup before index: %+v", res)
+	}
+	if db.indexed || db.byASN != nil {
+		t.Fatalf("Lookup unexpectedly built prefix index: indexed=%v len=%d", db.indexed, len(db.byASN))
+	}
+
+	// Concurrent Prefixes calls build the index once and return consistent results.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			name, prefs, ok := db.Prefixes(15169)
+			if !ok || name != "GOOGLE" || len(prefs) != 1 || prefs[0].String() != "8.8.8.0/24" {
+				t.Errorf("concurrent Prefixes = %q %v %v", name, prefs, ok)
+			}
+		}()
+	}
+	wg.Wait()
+	if !db.indexed || len(db.byASN) != 2 {
+		t.Fatalf("index not populated after Prefixes: indexed=%v len=%d", db.indexed, len(db.byASN))
+	}
+
+	// Close clears the index and subsequent Prefixes/Lookup calls fail safely.
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if db.indexed || db.byASN != nil {
+		t.Fatalf("Close did not release prefix index: indexed=%v len=%d", db.indexed, len(db.byASN))
+	}
+	if name, prefs, ok := db.Prefixes(15169); ok || name != "" || prefs != nil {
+		t.Fatalf("Prefixes after Close = %q %v %v, want empty/false", name, prefs, ok)
+	}
+
+	// Closing before any Prefixes call must also leave Prefixes safe.
+	db2, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if name, prefs, ok := db2.Prefixes(15169); ok || name != "" || prefs != nil {
+		t.Fatalf("Prefixes after immediate Close = %q %v %v, want empty/false", name, prefs, ok)
 	}
 }
 
