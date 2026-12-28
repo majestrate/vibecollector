@@ -1,3 +1,14 @@
+- semver: "0.1.3-1"
+  date: "2026-12-28T00:54:23Z"
+  packager: "Jeff Becker <jeff@llarp.net>"
+  deb:
+    urgency: medium
+    distributions:
+      - unstable
+  changes:
+    - note: "Add keyset-aligned and partial read-perf indexes for flows (migration 007) and covering indexes for DNS history (migration 004)."
+    - note: "Optimize country, city, port, and ASN flow list queries with per-branch LIMIT over (id, flow_start_ms) and rewrite DNS message lists with a page CTE."
+    - note: "Eliminate redundant buffer copies in the API query cache and deduplicate repeated per-response GeoIP lookups."
 - semver: "0.1.2-1"
   date: "2026-12-28T00:40:15Z"
   packager: "Jeff Becker <jeff@llarp.net>"
