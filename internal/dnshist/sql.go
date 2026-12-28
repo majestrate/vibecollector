@@ -12,29 +12,29 @@ var sqlFS embed.FS
 
 // stmts holds every DNS history statement prepared from the embedded SQL files.
 type stmts struct {
-	beginSession         *sql.Stmt
-	endSession           *sql.Stmt
-	insertFailure        *sql.Stmt
-	insertMessage        *sql.Stmt
-	insertQuestion       *sql.Stmt
-	insertRecord         *sql.Stmt
+	beginSession            *sql.Stmt
+	endSession              *sql.Stmt
+	insertFailure           *sql.Stmt
+	insertMessage           *sql.Stmt
+	insertQuestion          *sql.Stmt
+	insertRecord            *sql.Stmt
 	insertAddr              *sql.Stmt
 	clearMessageLinksBefore *sql.Stmt
 	deleteMessagesBefore    *sql.Stmt
 	deleteFailuresBefore    *sql.Stmt
-	listSessions         *sql.Stmt
-	listMessages         *sql.Stmt
-	listMessagesSrc      *sql.Stmt
-	listMessagesDst      *sql.Stmt
-	getMessage           *sql.Stmt
-	listQuestions        *sql.Stmt
-	listRecords          *sql.Stmt
-	listNames            *sql.Stmt
-	nameHistory          *sql.Stmt
-	listClients          *sql.Stmt
-	listClientsIface     *sql.Stmt
-	listFailures         *sql.Stmt
-	listAddrs            *sql.Stmt
+	listSessions            *sql.Stmt
+	listMessages            *sql.Stmt
+	listMessagesSrc         *sql.Stmt
+	listMessagesDst         *sql.Stmt
+	getMessage              *sql.Stmt
+	listQuestions           *sql.Stmt
+	listRecords             *sql.Stmt
+	listNames               *sql.Stmt
+	nameHistory             *sql.Stmt
+	listClients             *sql.Stmt
+	listClientsIface        *sql.Stmt
+	listFailures            *sql.Stmt
+	listAddrs               *sql.Stmt
 }
 
 func loadSQL(name string) (string, error) {
