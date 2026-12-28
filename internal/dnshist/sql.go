@@ -35,6 +35,7 @@ type stmts struct {
 	listClientsIface        *sql.Stmt
 	listFailures            *sql.Stmt
 	listAddrs               *sql.Stmt
+	walCheckpoint           *sql.Stmt
 }
 
 func loadSQL(name string) (string, error) {
@@ -89,6 +90,7 @@ func prepareAll(pool *sql.DB) (*stmts, error) {
 	prep(&s.listClientsIface, "list_clients_iface.sql")
 	prep(&s.listFailures, "list_failures.sql")
 	prep(&s.listAddrs, "list_addrs.sql")
+	prep(&s.walCheckpoint, "wal_checkpoint.sql")
 	if err != nil {
 		s.close()
 		return nil, err
@@ -104,7 +106,7 @@ func (s *stmts) close() {
 		s.beginSession, s.endSession, s.insertFailure, s.insertMessage, s.insertQuestion,
 		s.insertRecord, s.insertAddr, s.clearMessageLinksBefore, s.deleteMessagesBefore, s.deleteFailuresBefore,
 		s.listSessions, s.listMessages, s.listMessagesSrc, s.listMessagesDst, s.getMessage, s.listQuestions, s.listRecords,
-		s.listNames, s.nameHistory, s.listClients, s.listClientsIface, s.listFailures, s.listAddrs,
+		s.listNames, s.nameHistory, s.listClients, s.listClientsIface, s.listFailures, s.listAddrs, s.walCheckpoint,
 	} {
 		if stmt != nil {
 			_ = stmt.Close()

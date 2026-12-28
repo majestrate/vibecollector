@@ -61,9 +61,12 @@ type Event struct {
 }
 
 // Open creates or opens the DNS history database at cfg.Database, applies
-// goose migrations, and prepares every statement in sql/. cfg.Database
-// must be non-empty. The file is separate from the flow database.
-// Open does not start capture.
+// goose migrations, prepares every statement in sql/, and sets the pool to
+// 4 open connections and 1 idle connection. Every connection uses the DSN
+// pragmas: journal_mode=WAL, busy_timeout=5000, synchronous=NORMAL,
+// foreign_keys=ON, temp_store=FILE, cache_size=-16000, mmap_size=268435456,
+// and wal_autocheckpoint=1000. cfg.Database must be non-empty. The file is
+// separate from the flow database. Open does not start capture.
 func Open(cfg config.DNS) (*DB, error) {
 	if cfg.Database == "" {
 		return nil, fmt.Errorf("dnshist: database path is empty")
@@ -73,9 +76,10 @@ func Open(cfg config.DNS) (*DB, error) {
 		"&_pragma=busy_timeout(5000)" +
 		"&_pragma=synchronous(NORMAL)" +
 		"&_pragma=foreign_keys(1)" +
-		"&_pragma=temp_store(MEMORY)" +
-		"&_pragma=cache_size(-64000)" +
-		"&_pragma=mmap_size(268435456)"
+		"&_pragma=temp_store(FILE)" +
+		"&_pragma=cache_size(-16000)" +
+		"&_pragma=mmap_size(268435456)" +
+		"&_pragma=wal_autocheckpoint(1000)"
 	pool, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -122,6 +126,18 @@ func (db *DB) Close() error {
 	return db.pool.Close()
 }
 
+// Checkpoint runs PRAGMA wal_checkpoint(TRUNCATE) on the open DNS history pool
+// so WAL frames are folded back into the main database file. Callers invoke it
+// during shutdown before Close. A nil DB is a no-op. Any non-nil error is the
+// SQLite error returned by the checkpoint statement.
+func (db *DB) Checkpoint() error {
+	if db == nil || db.pool == nil || db.stmts == nil {
+		return nil
+	}
+	var busy, logFrames, checkpointed int
+	return db.stmtQueryRow(context.Background(), db.stmts.walCheckpoint).Scan(&busy, &logFrames, &checkpointed)
+}
+
 const (
 	// tsFormat is fixed-width UTC RFC3339Nano so SQLite text comparisons match chronological order.
 	tsFormat      = "2006-01-02T15:04:05.000000000Z"
@@ -158,6 +174,23 @@ func (db *DB) EndSession(ctx context.Context, id int64, captured, dropped, failu
 // records, and A/AAAA address rows. A failure becomes parse_failure.
 // Responses are paired to a recent query with the same DNS id and reversed tuple.
 func (db *DB) Write(ctx context.Context, ev Event) error {
+	return db.WriteBatch(ctx, []Event{ev})
+}
+
+// WriteBatch stores all events in a single SQLite transaction. Each decoded
+// message becomes a dns_message row plus its question, record, and A/AAAA
+// address rows; each failure event becomes a parse_failure row. Responses are
+// paired to recent queries from either earlier commits or earlier events in
+// the same batch. In-memory pending-query state is updated only after the
+// transaction commits, so a failed or canceled batch leaves pending state
+// intact. An empty slice is a no-op and returns nil. A nil db returns an error.
+func (db *DB) WriteBatch(ctx context.Context, events []Event) error {
+	if db == nil || db.pool == nil {
+		return fmt.Errorf("dnshist: nil db")
+	}
+	if len(events) == 0 {
+		return nil
+	}
 	db.mu.Lock()
 	session := db.session
 	db.mu.Unlock()
@@ -168,15 +201,6 @@ func (db *DB) Write(ctx context.Context, ev Event) error {
 		}
 		session = id
 	}
-	if ev.Message == nil {
-		_, err := db.stmtExec(ctx, db.stmts.insertFailure, session, formatTS(ev.Time), ev.Iface, ev.Proto, addrText(ev.Src), ev.SrcPort, addrText(ev.Dst), ev.DstPort, ev.Failure, ev.Raw)
-		return err
-	}
-	return db.writeMessage(ctx, session, ev)
-}
-
-func (db *DB) writeMessage(ctx context.Context, session int64, ev Event) error {
-	msg := ev.Message
 	release := db.gate.Share()
 	defer release()
 	tx, err := db.pool.BeginTx(ctx, nil)
@@ -184,70 +208,141 @@ func (db *DB) writeMessage(ctx context.Context, session int64, ev Event) error {
 		return err
 	}
 	defer tx.Rollback()
-	var queryID any
-	if msg.Response {
-		if id, ok := db.takePair(ev, msg.ID); ok {
-			queryID = id
+
+	var (
+		insertFailure  *sql.Stmt
+		insertMessage  *sql.Stmt
+		insertQuestion *sql.Stmt
+		insertRecord   *sql.Stmt
+		insertAddr     *sql.Stmt
+	)
+	bind := func(dst **sql.Stmt, base *sql.Stmt) *sql.Stmt {
+		if *dst == nil {
+			*dst = tx.StmtContext(ctx, base)
 		}
+		return *dst
 	}
-	var rcode any
-	if msg.Response {
-		rcode = int(msg.RCode)
-	}
-	var edns, dok any
-	if msg.EDNSUDP != nil {
-		edns = int(*msg.EDNSUDP)
-	}
-	if msg.DNSSECOK != nil {
-		if *msg.DNSSECOK {
-			dok = 1
-		} else {
-			dok = 0
+	defer func() {
+		for _, s := range []*sql.Stmt{insertFailure, insertMessage, insertQuestion, insertRecord, insertAddr} {
+			if s != nil {
+				_ = s.Close()
+			}
 		}
-	}
-	qr := 0
-	if msg.Response {
-		qr = 1
-	}
-	res, err := tx.StmtContext(ctx, db.stmts.insertMessage).ExecContext(ctx,
-		session, formatTS(ev.Time), ev.Iface, ev.IPVer, ev.Proto,
-		addrText(ev.Src), ev.SrcPort, addrText(ev.Dst), ev.DstPort,
-		msg.ID, qr, msg.Opcode, rcode, btoi(msg.AA), btoi(msg.TC), btoi(msg.RD), btoi(msg.RA), btoi(msg.AD), btoi(msg.CD),
-		len(msg.Questions), len(msg.Answers), len(msg.Authority), len(msg.Additional),
-		edns, dok, queryID, msg.Payload)
-	if err != nil {
-		return err
-	}
-	mid, err := res.LastInsertId()
-	if err != nil {
-		return err
-	}
-	for _, q := range msg.Questions {
-		if _, err := tx.StmtContext(ctx, db.stmts.insertQuestion).ExecContext(ctx, mid, q.Name, q.Type, TypeName(q.Type), q.Class); err != nil {
+	}()
+
+	var (
+		added    map[pairKey]pendingQuery
+		consumed map[pairKey]struct{}
+	)
+	for _, ev := range events {
+		if ev.Message == nil {
+			if _, err := bind(&insertFailure, db.stmts.insertFailure).ExecContext(ctx,
+				session, formatTS(ev.Time), ev.Iface, ev.Proto,
+				addrText(ev.Src), ev.SrcPort, addrText(ev.Dst), ev.DstPort, ev.Failure, ev.Raw); err != nil {
+				return err
+			}
+			continue
+		}
+		msg := ev.Message
+		var queryID any
+		if msg.Response {
+			key := responsePairKey(ev, msg.ID)
+			if p, ok := added[key]; ok {
+				delete(added, key)
+				if ev.Time.Sub(p.at).Abs() <= 5*time.Second {
+					queryID = p.id
+				}
+			} else if _, already := consumed[key]; !already {
+				if p, ok := db.peekPending(key); ok {
+					if consumed == nil {
+						consumed = map[pairKey]struct{}{}
+					}
+					consumed[key] = struct{}{}
+					if ev.Time.Sub(p.at).Abs() <= 5*time.Second {
+						queryID = p.id
+					}
+				}
+			}
+		}
+		var rcode any
+		if msg.Response {
+			rcode = int(msg.RCode)
+		}
+		var edns, dok any
+		if msg.EDNSUDP != nil {
+			edns = int(*msg.EDNSUDP)
+		}
+		if msg.DNSSECOK != nil {
+			if *msg.DNSSECOK {
+				dok = 1
+			} else {
+				dok = 0
+			}
+		}
+		qr := 0
+		if msg.Response {
+			qr = 1
+		}
+		res, err := bind(&insertMessage, db.stmts.insertMessage).ExecContext(ctx,
+			session, formatTS(ev.Time), ev.Iface, ev.IPVer, ev.Proto,
+			addrText(ev.Src), ev.SrcPort, addrText(ev.Dst), ev.DstPort,
+			msg.ID, qr, msg.Opcode, rcode, btoi(msg.AA), btoi(msg.TC), btoi(msg.RD), btoi(msg.RA), btoi(msg.AD), btoi(msg.CD),
+			len(msg.Questions), len(msg.Answers), len(msg.Authority), len(msg.Additional),
+			edns, dok, queryID, msg.Payload)
+		if err != nil {
 			return err
 		}
-	}
-	if err := db.insertRecords(ctx, tx, mid, "answer", msg.Answers); err != nil {
-		return err
-	}
-	if err := db.insertRecords(ctx, tx, mid, "authority", msg.Authority); err != nil {
-		return err
-	}
-	if err := db.insertRecords(ctx, tx, mid, "additional", msg.Additional); err != nil {
-		return err
+		mid, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		for _, q := range msg.Questions {
+			if _, err := bind(&insertQuestion, db.stmts.insertQuestion).ExecContext(ctx, mid, q.Name, q.Type, TypeName(q.Type), q.Class); err != nil {
+				return err
+			}
+		}
+		if err := db.insertRecordsBatch(ctx, &insertRecord, &insertAddr, bind, mid, "answer", msg.Answers); err != nil {
+			return err
+		}
+		if err := db.insertRecordsBatch(ctx, &insertRecord, &insertAddr, bind, mid, "authority", msg.Authority); err != nil {
+			return err
+		}
+		if err := db.insertRecordsBatch(ctx, &insertRecord, &insertAddr, bind, mid, "additional", msg.Additional); err != nil {
+			return err
+		}
+		if !msg.Response {
+			key := queryPairKey(ev, msg.ID)
+			if added == nil {
+				added = map[pairKey]pendingQuery{}
+			}
+			added[key] = pendingQuery{id: mid, at: ev.Time}
+			delete(consumed, key)
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	if !msg.Response {
-		db.remember(ev, msg.ID, mid)
+	if len(consumed) > 0 || len(added) > 0 {
+		db.mu.Lock()
+		for k := range consumed {
+			delete(db.pending, k)
+		}
+		for k, p := range added {
+			if len(db.pending) >= maxPendingMap {
+				db.prunePendingLocked(p.at)
+			}
+			if len(db.pending) < maxPendingMap {
+				db.pending[k] = p
+			}
+		}
+		db.mu.Unlock()
 	}
 	return nil
 }
 
-func (db *DB) insertRecords(ctx context.Context, tx *sql.Tx, mid int64, section string, recs []Record) error {
+func (db *DB) insertRecordsBatch(ctx context.Context, insertRecord, insertAddr **sql.Stmt, bind func(**sql.Stmt, *sql.Stmt) *sql.Stmt, mid int64, section string, recs []Record) error {
 	for _, rec := range recs {
-		res, err := tx.StmtContext(ctx, db.stmts.insertRecord).ExecContext(ctx, mid, section, rec.Name, rec.Type, TypeName(rec.Type), rec.Class, rec.TTL, rec.RData)
+		res, err := bind(insertRecord, db.stmts.insertRecord).ExecContext(ctx, mid, section, rec.Name, rec.Type, TypeName(rec.Type), rec.Class, rec.TTL, rec.RData)
 		if err != nil {
 			return err
 		}
@@ -263,14 +358,14 @@ func (db *DB) insertRecords(ctx context.Context, tx *sql.Tx, mid int64, section 
 		if rec.Addr.Is4() {
 			family = 4
 		}
-		if _, err := tx.StmtContext(ctx, db.stmts.insertAddr).ExecContext(ctx, rid, mid, section, rec.Name, rec.Type, family, rec.Addr.String(), blob, rec.TTL); err != nil {
+		if _, err := bind(insertAddr, db.stmts.insertAddr).ExecContext(ctx, rid, mid, section, rec.Name, rec.Type, family, rec.Addr.String(), blob, rec.TTL); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (db *DB) remember(ev Event, dnsID uint16, id int64) {
+func queryPairKey(ev Event, dnsID uint16) pairKey {
 	key := pairKey{id: dnsID, proto: ev.Proto}
 	if ev.DstPort == 53 {
 		key.client, key.clientPort = addrText(ev.Src), ev.SrcPort
@@ -279,25 +374,10 @@ func (db *DB) remember(ev Event, dnsID uint16, id int64) {
 		key.client, key.clientPort = addrText(ev.Dst), ev.DstPort
 		key.server, key.servPort = addrText(ev.Src), ev.SrcPort
 	}
-	db.mu.Lock()
-	if len(db.pending) >= maxPendingMap {
-		db.prunePendingLocked(ev.Time)
-	}
-	if len(db.pending) < maxPendingMap {
-		db.pending[key] = pendingQuery{id: id, at: ev.Time}
-	}
-	db.mu.Unlock()
+	return key
 }
 
-func (db *DB) prunePendingLocked(now time.Time) {
-	for k, p := range db.pending {
-		if now.Sub(p.at).Abs() > 5*time.Second {
-			delete(db.pending, k)
-		}
-	}
-}
-
-func (db *DB) takePair(ev Event, dnsID uint16) (int64, bool) {
+func responsePairKey(ev Event, dnsID uint16) pairKey {
 	key := pairKey{id: dnsID, proto: ev.Proto}
 	if ev.SrcPort == 53 {
 		key.client, key.clientPort = addrText(ev.Dst), ev.DstPort
@@ -306,17 +386,22 @@ func (db *DB) takePair(ev Event, dnsID uint16) (int64, bool) {
 		key.client, key.clientPort = addrText(ev.Src), ev.SrcPort
 		key.server, key.servPort = addrText(ev.Dst), ev.DstPort
 	}
+	return key
+}
+
+func (db *DB) peekPending(key pairKey) (pendingQuery, bool) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	p, ok := db.pending[key]
-	if !ok {
-		return 0, false
+	return p, ok
+}
+
+func (db *DB) prunePendingLocked(now time.Time) {
+	for k, p := range db.pending {
+		if now.Sub(p.at).Abs() > 5*time.Second {
+			delete(db.pending, k)
+		}
 	}
-	delete(db.pending, key)
-	if ev.Time.Sub(p.at).Abs() > 5*time.Second {
-		return 0, false
-	}
-	return p.id, true
 }
 
 // Sweep deletes messages older than the retention horizon. Questions, records,

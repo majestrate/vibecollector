@@ -203,3 +203,46 @@ func TestVacuumerInterval(t *testing.T) {
 		t.Fatal(n.Load())
 	}
 }
+
+func TestVacuumIfNeededSkipsCleanAndReclaimsFragmented(t *testing.T) {
+	db := openVacuumDNS(t)
+	prev := vacuumExec
+	var runs atomic.Int32
+	var tempStoreSeen atomic.Int32
+	vacuumExec = func(ctx context.Context, d *DB) error {
+		runs.Add(1)
+		var ts int
+		if err := d.pool.QueryRowContext(ctx, `PRAGMA temp_store`).Scan(&ts); err != nil {
+			return err
+		}
+		tempStoreSeen.Store(int32(ts))
+		_, err := d.pool.ExecContext(ctx, "VACUUM")
+		return err
+	}
+	t.Cleanup(func() { vacuumExec = prev })
+
+	if err := db.VacuumIfNeeded(context.Background()); err != nil {
+		t.Fatalf("clean VacuumIfNeeded: %v", err)
+	}
+	if runs.Load() != 0 {
+		t.Fatalf("VacuumIfNeeded ran %d times on clean DNS DB, want 0", runs.Load())
+	}
+
+	dirtyDNSFreelist(t, db)
+	if err := db.VacuumIfNeeded(context.Background()); err != nil {
+		t.Fatalf("fragmented VacuumIfNeeded: %v", err)
+	}
+	if runs.Load() != 1 {
+		t.Fatalf("VacuumIfNeeded ran %d times on fragmented DNS DB, want 1", runs.Load())
+	}
+	if tempStoreSeen.Load() != 1 {
+		t.Fatalf("DNS vacuum connection temp_store = %d, want 1 (FILE)", tempStoreSeen.Load())
+	}
+	var free int
+	if err := db.pool.QueryRow(`PRAGMA freelist_count`).Scan(&free); err != nil {
+		t.Fatal(err)
+	}
+	if free != 0 {
+		t.Fatalf("freelist_count after VacuumIfNeeded = %d, want 0", free)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"log/slog"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -452,5 +453,161 @@ func TestSubsecondRangeOrderSweepAndSuffix(t *testing.T) {
 	// Sweep straddling paired query (inRangeSubsec) and response (inRangeSubsec+2s) succeeds without FK error.
 	if err := db.Sweep(ctx, inRangeSubsec.Add(time.Hour+time.Second)); err != nil {
 		t.Fatalf("Sweep across straddling pair failed: %v", err)
+	}
+}
+
+func TestWriteBatchPairsWithinAndAcrossBatches(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "dns-batch.db")
+	db, err := Open(config.DNS{Database: path, Retention: 24 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	if _, err := db.BeginSession(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	client := netip.MustParseAddr("192.0.2.10")
+	server := netip.MustParseAddr("192.0.2.53")
+
+	q1, err := Parse(encodeQuery(101, "same-batch.example", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1, err := Parse(encodeResponse(101, "same-batch.example", 1, netip.MustParseAddr("198.51.100.1")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q2, err := Parse(encodeQuery(102, "cross-batch.example", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := Parse(encodeResponse(102, "cross-batch.example", 1, netip.MustParseAddr("198.51.100.2")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q3, err := Parse(encodeQuery(103, "rollback.example", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	batch1 := []Event{
+		{Time: now, Iface: "lan0", IPVer: 4, Proto: "udp", Src: client, SrcPort: 50001, Dst: server, DstPort: 53, Message: &q1},
+		{Time: now.Add(5 * time.Millisecond), Iface: "lan0", IPVer: 4, Proto: "udp", Src: server, SrcPort: 53, Dst: client, DstPort: 50001, Message: &r1},
+		{Time: now.Add(10 * time.Millisecond), Iface: "lan0", IPVer: 4, Proto: "udp", Src: client, SrcPort: 50002, Dst: server, DstPort: 53, Message: &q2},
+		{Time: now.Add(15 * time.Millisecond), Iface: "lan0", IPVer: 4, Proto: "udp", Src: client, SrcPort: 50003, Dst: server, DstPort: 53, Failure: "short header", Raw: []byte{1, 2, 3}},
+	}
+	if err := db.WriteBatch(ctx, batch1); err != nil {
+		t.Fatalf("batch1: %v", err)
+	}
+	if len(db.pending) != 1 {
+		t.Fatalf("pending after batch1 = %d, want 1 (only q2)", len(db.pending))
+	}
+
+	// A canceled batch must roll back without consuming q2 or remembering q3.
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := db.WriteBatch(canceled, []Event{
+		{Time: now.Add(20 * time.Millisecond), Iface: "lan0", IPVer: 4, Proto: "udp", Src: server, SrcPort: 53, Dst: client, DstPort: 50002, Message: &r2},
+		{Time: now.Add(25 * time.Millisecond), Iface: "lan0", IPVer: 4, Proto: "udp", Src: client, SrcPort: 50004, Dst: server, DstPort: 53, Message: &q3},
+	}); err == nil {
+		t.Fatal("expected canceled batch to fail")
+	}
+	if len(db.pending) != 1 {
+		t.Fatalf("pending after failed batch = %d, want 1 (q2 preserved)", len(db.pending))
+	}
+
+	// Second batch pairs r2 with q2 across batches.
+	if err := db.WriteBatch(ctx, []Event{
+		{Time: now.Add(30 * time.Millisecond), Iface: "lan0", IPVer: 4, Proto: "udp", Src: server, SrcPort: 53, Dst: client, DstPort: 50002, Message: &r2},
+	}); err != nil {
+		t.Fatalf("batch2: %v", err)
+	}
+	if len(db.pending) != 0 {
+		t.Fatalf("pending after batch2 = %d, want 0", len(db.pending))
+	}
+
+	q, err := NewQuery(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rg := Range{Start: now.Add(-time.Minute), End: now.Add(time.Minute), TZ: "UTC"}
+	page, err := q.Messages(ctx, MessageFilter{Range: rg, Limit: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Messages) != 4 {
+		t.Fatalf("messages = %d, want 4", len(page.Messages))
+	}
+	paired := map[int]bool{}
+	for _, m := range page.Messages {
+		if m.QR == "response" && m.QueryMessageID != nil {
+			paired[m.DNSID] = true
+		}
+	}
+	if !paired[101] || !paired[102] {
+		t.Fatalf("expected both same-batch (101) and cross-batch (102) responses to pair, got %+v", paired)
+	}
+	fails, err := q.Failures(ctx, rg, "", 10, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fails.Failures) != 1 || fails.Failures[0].Reason != "short header" {
+		t.Fatalf("failures = %+v", fails)
+	}
+
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if info, err := os.Stat(path + "-wal"); err == nil && info.Size() != 0 {
+		t.Fatalf("wal size after Checkpoint(TRUNCATE) = %d, want 0", info.Size())
+	}
+}
+
+func TestDNSPragmasTempFileAndBoundedCache(t *testing.T) {
+	db, err := Open(config.DNS{Database: filepath.Join(t.TempDir(), "dns-pragmas.db"), Retention: 24 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if db.maxOpen != 4 || db.maxIdle != 1 {
+		t.Fatalf("pool limits = (%d, %d), want (4, 1)", db.maxOpen, db.maxIdle)
+	}
+
+	ctx := context.Background()
+	c1, err := db.pool.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	c2, err := db.pool.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+
+	for i, conn := range []*sql.Conn{c1, c2} {
+		var tempStore, cacheSize, walAuto int
+		if err := conn.QueryRowContext(ctx, `PRAGMA temp_store`).Scan(&tempStore); err != nil {
+			t.Fatalf("conn %d temp_store: %v", i, err)
+		}
+		if err := conn.QueryRowContext(ctx, `PRAGMA cache_size`).Scan(&cacheSize); err != nil {
+			t.Fatalf("conn %d cache_size: %v", i, err)
+		}
+		if err := conn.QueryRowContext(ctx, `PRAGMA wal_autocheckpoint`).Scan(&walAuto); err != nil {
+			t.Fatalf("conn %d wal_autocheckpoint: %v", i, err)
+		}
+		if tempStore != 1 {
+			t.Fatalf("conn %d temp_store = %d, want 1 (FILE)", i, tempStore)
+		}
+		if cacheSize != -16000 {
+			t.Fatalf("conn %d cache_size = %d, want -16000", i, cacheSize)
+		}
+		if walAuto != 1000 {
+			t.Fatalf("conn %d wal_autocheckpoint = %d, want 1000", i, walAuto)
+		}
 	}
 }

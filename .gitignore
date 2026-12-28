@@ -12,3 +12,6 @@ resume-grok-session.sh
 /out
 .idea
 /dist
+*.o
+*_gen.go
+

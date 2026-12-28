@@ -3,6 +3,7 @@ module github.com/majestrate/vibecollector
 go 1.26.0
 
 require (
+	github.com/cilium/ebpf v0.22.0
 	github.com/goreleaser/nfpm/v2 v2.43.1
 	github.com/hashicorp/golang-lru/v2 v2.0.7
 	github.com/maxmind/mmdbwriter v1.2.0

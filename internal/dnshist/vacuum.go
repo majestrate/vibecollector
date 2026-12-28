@@ -11,7 +11,7 @@ import (
 
 const (
 	poolConns = 4
-	poolIdle  = 2
+	poolIdle  = 1
 )
 
 type gatedRows = utils.GatedRows
@@ -42,10 +42,12 @@ func (db *DB) stmtQueryRow(ctx context.Context, stmt *sql.Stmt, args ...any) *ga
 // Tests replace it to force the free-space check without filling the disk.
 var freeBytes = utils.FreeBytes
 
+const periodicVacuumMinFreeRatio = 0.10
+
 // runVacuum is the VACUUM call the timer uses.
 // Tests replace it to count passes without rebuilding a database.
 var runVacuum = func(ctx context.Context, db *DB) error {
-	return db.Vacuum(ctx)
+	return db.VacuumIfNeeded(ctx)
 }
 
 // vacuumExec runs the VACUUM statement. Tests replace it to hold the
@@ -77,6 +79,19 @@ var vacuumProgressEvery = 10 * time.Second
 // phase changes, and every 10 seconds while the phase stays the same. A nil
 // error means SQLite finished the rebuild. Rows are unchanged.
 func (db *DB) Vacuum(ctx context.Context) error {
+	return db.vacuum(ctx, 0)
+}
+
+// VacuumIfNeeded rebuilds the DNS history file only when at least 10% of its
+// pages are on SQLite's freelist. When freelist_count is zero or below that
+// ratio, it logs dns vacuum skipped and returns nil without rewriting the
+// database. All locking, cancellation, disk-space, and progress behavior
+// otherwise matches Vacuum. A nil db returns an error.
+func (db *DB) VacuumIfNeeded(ctx context.Context) error {
+	return db.vacuum(ctx, periodicVacuumMinFreeRatio)
+}
+
+func (db *DB) vacuum(ctx context.Context, minFreeRatio float64) error {
 	if db == nil || db.pool == nil {
 		return fmt.Errorf("dnshist: nil db")
 	}
@@ -90,10 +105,11 @@ func (db *DB) Vacuum(ctx context.Context) error {
 		Exec: func(ctx context.Context) error {
 			return vacuumExec(ctx, db)
 		},
-		Name:      "dns",
-		ErrPrefix: "dnshist",
-		Poll:      vacuumProgressInterval,
-		Every:     vacuumProgressEvery,
+		Name:         "dns",
+		ErrPrefix:    "dnshist",
+		Poll:         vacuumProgressInterval,
+		Every:        vacuumProgressEvery,
+		MinFreeRatio: minFreeRatio,
 	})
 }
 

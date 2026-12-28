@@ -52,6 +52,14 @@ jobs:
             exit 1
           fi
 
+      - name: Install eBPF build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm libbpf-dev linux-libc-dev
+
+      - name: Generate eBPF filter
+        run: make generate
+
       - name: go vet
         run: CGO_ENABLED=0 go vet ./...
 
@@ -86,6 +94,11 @@ jobs:
           cache: pnpm
           cache-dependency-path: ui/pnpm-lock.yaml
 
+      - name: Install eBPF build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm libbpf-dev linux-libc-dev
+
       - name: Go tests
         run: make test
 
@@ -119,6 +132,11 @@ jobs:
           node-version: "22"
           cache: pnpm
           cache-dependency-path: ui/pnpm-lock.yaml
+
+      - name: Install eBPF build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm libbpf-dev linux-libc-dev
 
       - name: Build packages
         run: make package
